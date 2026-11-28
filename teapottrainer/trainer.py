@@ -458,6 +458,7 @@ class TeapotTrainer:
             ],
             lr=lr,
             betas=(0.9, 0.95),
+            eps=1e-8,
         )
 
     def _set_lr(self, optimizer, progress: float, peak: float) -> float:

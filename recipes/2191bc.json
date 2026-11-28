@@ -1,0 +1,107 @@
+{
+  "id": "2191bc",
+  "run_name": "teapot-SmolLM2-135M-2191bc",
+  "script": "recipes/train_2191bc.py",
+  "note": "Frozen snapshot of the 135M / 66B recipe that launched teapot-SmolLM2-135M-2191bc. train.py on main is the next ~480M / 100B cosine job. The 126.5M mix here is the checkpoint probe, not dedicated post-pretrain SFT. teapotembedding is a sidecar and is not in the LM count.",
+  "tokenizer": "HuggingFaceTB/SmolLM2-135M",
+  "chat_format": "smollm",
+  "init_from": null,
+  "batch_size": 8,
+  "grad_accum": 16,
+  "model": {
+    "model_type": "custom",
+    "custom_model_cls": "TeapotForCausalLM",
+    "custom_config_cls": "build_rag_config",
+    "hidden_size": 768,
+    "num_hidden_layers": 16,
+    "num_attention_heads": 12,
+    "num_key_value_heads": 4,
+    "head_dim": 64,
+    "intermediate_size": 2048,
+    "max_position_embeddings": 2048,
+    "vocab_size": 49152,
+    "tie_word_embeddings": true,
+    "lm_parameters": 138437376
+  },
+  "optimizer": {
+    "name": "AdamW",
+    "decoupled": true,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "weight_decay": 0.1,
+    "weight_decay_1d": 0.0
+  },
+  "schedule": {
+    "kind": "cosine",
+    "warmup_fraction": 0.02,
+    "floor_ratio": 0.1,
+    "peak_lr": 0.003
+  },
+  "pretrain": {
+    "token_budget": 66000000000,
+    "lr": 0.003,
+    "compile": true,
+    "checkpoint_every_tokens": 3000000000,
+    "early_stop": {
+      "metric": "fineweb",
+      "window_tokens": 20000000000,
+      "min_delta": 0.02,
+      "patience": 1
+    },
+    "mix": [
+      {"source": "HuggingFaceFW/fineweb-edu", "subset": null, "target_tokens": 26400000000, "weight": 1.0, "share": 0.4},
+      {"source": "HuggingFaceTB/dclm-edu", "subset": null, "target_tokens": 9900000000, "weight": 1.0, "share": 0.15},
+      {"source": "HuggingFaceTB/finemath", "subset": "finemath-4plus", "target_tokens": 9900000000, "weight": 1.0, "share": 0.15},
+      {"source": "HuggingFaceTB/finemath", "subset": "infiwebmath-4plus", "target_tokens": 6600000000, "weight": 1.0, "share": 0.1},
+      {"source": "utter-project/stack-edu-HF", "subset": null, "target_tokens": 6600000000, "weight": 1.0, "share": 0.1},
+      {"source": "HuggingFaceTB/smollm-corpus", "subset": "cosmopedia-v2", "target_tokens": 6600000000, "weight": 1.0, "share": 0.1}
+    ]
+  },
+  "bridge": {
+    "token_budget": 4000000000,
+    "lr_scale": 0.1,
+    "compile": false,
+    "checkpoint_every_tokens": 3000000000,
+    "mix": [
+      {"source": "HuggingFaceTB/finemath", "subset": "finemath-4plus", "target_tokens": 1200000000, "weight": 1.0, "share": 0.3},
+      {"source": "HuggingFaceTB/finemath", "subset": "infiwebmath-4plus", "target_tokens": 800000000, "weight": 1.0, "share": 0.2},
+      {"source": "HuggingFaceTB/smollm-corpus", "subset": "cosmopedia-v2", "target_tokens": 800000000, "weight": 1.0, "share": 0.2},
+      {"source": "HuggingFaceFW/fineweb-edu", "subset": null, "target_tokens": 600000000, "weight": 1.0, "share": 0.15},
+      {"source": "utter-project/stack-edu-HF", "subset": null, "target_tokens": 600000000, "weight": 1.0, "share": 0.15}
+    ]
+  },
+  "sft_probe": {
+    "token_budget": 126500000,
+    "lr": 0.0006,
+    "cadence_tokens": 3000000000,
+    "note": "Checkpoint probe mix. Dedicated post-pretrain SFT is a later job.",
+    "mix": [
+      {"source": "HuggingFaceFW/fineweb-edu", "subset": null, "split": "train", "template": null, "target_tokens": 24000000, "weight": 1.0},
+      {"source": "HuggingFaceH4/ultrachat_200k", "subset": null, "split": "train_sft", "template": "messages_format", "target_tokens": 8000000, "weight": 1.0},
+      {"source": "tatsu-lab/alpaca", "subset": null, "split": "train", "template": "format_alpaca", "target_tokens": 5000000, "weight": 1.0},
+      {"source": "teapotai/teapot-chat", "subset": null, "split": "train", "template": "format_teapot_chat", "target_tokens": 14000000, "weight": 4.0},
+      {"source": "teapotai/synthqa", "subset": null, "split": "train", "template": "format_synthqa_answerable", "target_tokens": 10000000, "weight": 4.0},
+      {"source": "teapotai/synthqa", "subset": null, "split": "train", "template": "format_synthqa_unanswerable", "target_tokens": 6000000, "weight": 4.0},
+      {"source": "teapotai/synthqa", "subset": null, "split": "train", "template": "format_synthqa_contrastive", "target_tokens": 6000000, "weight": 4.0},
+      {"source": "rajpurkar/squad_v2", "subset": null, "split": "train", "template": "format_squad_answerable", "target_tokens": 5000000, "weight": 1.0},
+      {"source": "rajpurkar/squad_v2", "subset": null, "split": "train", "template": "format_squad_unanswerable", "target_tokens": 2500000, "weight": 1.0},
+      {"source": "rajpurkar/squad_v2", "subset": null, "split": "train", "template": "format_squad_contrastive", "target_tokens": 3000000, "weight": 1.0},
+      {"source": "hotpotqa/hotpot_qa", "subset": "distractor", "split": "train", "template": "format_hotpot", "target_tokens": 3000000, "weight": 1.0},
+      {"source": "hotpotqa/hotpot_qa", "subset": "distractor", "split": "train", "template": "format_hotpot_contrastive", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "ucinlp/drop", "subset": null, "split": "train", "template": "format_drop", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "stanfordnlp/coqa", "subset": null, "split": "train", "template": "format_coqa", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "openai/gsm8k", "subset": "main", "split": "train", "template": "format_gsm8k", "target_tokens": 4000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "metamathqa-50k", "split": "train", "template": "messages_format", "target_tokens": 6000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "apigen-80k", "split": "train", "template": "format_apigen_aliased", "target_tokens": 4000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "apigen-80k", "split": "train", "template": "format_apigen_decision", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "apigen-80k", "split": "train", "template": "format_apigen_missing_argument", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "apigen-80k", "split": "train", "template": "format_apigen_unrelated_tool", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "nvidia/When2Call", "subset": "train_sft", "split": "train", "template": "format_when2call_ask", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "nvidia/When2Call", "subset": "train_sft", "split": "train", "template": "format_when2call_refuse", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "NousResearch/hermes-function-calling-v1", "subset": "func_calling", "split": "train", "template": "format_hermes", "target_tokens": 3000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "smol-constraints", "split": "train", "template": "messages_format", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "systemchats-30k", "split": "train", "template": "messages_format", "target_tokens": 2000000, "weight": 1.0},
+      {"source": "HuggingFaceTB/smoltalk", "subset": "openhermes-100k", "split": "train", "template": "messages_format", "target_tokens": 3000000, "weight": 1.0}
+    ]
+  }
+}
