@@ -121,13 +121,14 @@ def test_train_script_uses_the_same_constructor():
     config.before_batch[0](probe, "pretrain")
     assert probe.config.reasoning_effort == 1
     assert config.model.model_type == "custom"
-    assert config.model.layers == 16
-    assert config.model.hidden_size == 768
-    assert config.model.heads == 12
-    assert config.model.kv_heads == 4
-    assert config.model.intermediate == 2048
+    assert config.model.layers == 24
+    assert config.model.hidden_size == 1280
+    assert config.model.heads == 20
+    assert config.model.kv_heads == 5
+    assert config.model.intermediate == 3456
     assert config.model.seq_len == 2048
     assert config.model.hidden_size % config.model.heads == 0
+    assert config.model.hidden_size // config.model.heads == 64
     assert config.model.custom_model_cls.__name__ == "TeapotForCausalLM"
     built = config.model.custom_config_cls(
         vocab_size=49152,
@@ -152,16 +153,19 @@ def test_train_script_uses_the_same_constructor():
     assert TrainingConfig().chat_format == "plain"
     assert config.init_from is None
     assert TrainingConfig().init_from is None
-    assert config.lr == 3e-3
+    assert config.lr == 2e-3
     assert config.sft_lr == 6e-4
     assert config.sft_at_checkpoints is True
-    assert config.plateau_window_tokens == 20_000_000_000
-    assert config.plateau_min_loss_drop == 0.02
+    assert config.plateau_window_tokens == 0
     assert config.eval_every_percent == 100.0
-    assert config.eval_every_tokens == 3_000_000_000
+    assert config.eval_every_tokens == 20_000_000_000
     assert TrainingConfig().eval_every_tokens == 0
-    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 66_000_000_000
-    assert sum(spec.target_tokens for spec in config.bridge_datasets) == 4_000_000_000
+    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 100_000_000_000
+    assert config.bridge_datasets == []
+    assert [phase.name for phase in config.phases] == ["pretrain"]
+    assert config.phases[0].on_checkpoint[0].__name__ == "fork_sft"
+    assert config.phases[0].on_complete[0].__name__ == "fork_sft"
+    assert config.phases[0].early_stop is None
     pretrain_names = [(spec.source.name, spec.source.subset) for spec in config.pretrain_datasets]
     assert ("HuggingFaceTB/dclm-edu", None) in pretrain_names
     assert ("HuggingFaceFW/fineweb-edu", None) in pretrain_names
@@ -1917,18 +1921,20 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
     import os
     import tempfile
 
-    from train import build_config
     from teapottrainer.phases import phases_from_legacy, same_recipe
     from teapottrainer.trainer import TeapotTrainer
 
-    config = build_config()
-    assert [phase.name for phase in config.phases] == ["pretrain", "bridge", "sft"]
+    config = TrainingConfig(
+        pretrain_datasets=[DatasetSpec(source="toy", target_tokens=8)],
+        sft_datasets=[DatasetSpec(source="toy", target_tokens=2)],
+        sft_at_checkpoints=True,
+        compile=False,
+        eval_every_tokens=3,
+        tokenizer="hash-probe-legacy-match",
+    )
+    config = config.model_copy(update={"phases": phases_from_legacy(config)})
+    assert [phase.name for phase in config.phases] == ["pretrain", "sft"]
     assert same_recipe(list(config.phases), phases_from_legacy(config), config)
-    assert config.phases[0].token_budget == 66_000_000_000
-    assert config.phases[0].early_stop.window_tokens == 20_000_000_000
-    assert config.phases[1].token_budget == 4_000_000_000
-    assert config.phases[2].token_budget == 126_500_000
-    assert config.phases[2].fork_required is True
     previous = os.getcwd()
     workspace = tempfile.mkdtemp()
     try:
@@ -1942,6 +1948,103 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
             legacy.writer.close()
     finally:
         os.chdir(previous)
+
+
+def test_train_script_is_pretrain_plus_probes_not_trailing_sft():
+    from train import build_config
+    from teapottrainer.modeling_teapot import llama_parameter_count
+    from teapottrainer.phases import phases_from_legacy, same_recipe
+
+    config = build_config()
+    assert [phase.name for phase in config.phases] == ["pretrain"]
+    assert config.phases[0].token_budget == 100_000_000_000
+    assert config.phases[0].checkpoint.every_tokens == 20_000_000_000
+    assert config.phases[0].lr == 2e-3
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 126_500_000
+    assert not any(phase.name == "sft" for phase in config.phases)
+    assert not same_recipe(list(config.phases), phases_from_legacy(config), config)
+    assert llama_parameter_count(49152, 1280, 24, 20, 5, 3456) == 479_786_240
+
+
+def test_2191bc_recipe_snapshot_is_preserved():
+    import json
+    from pathlib import Path
+
+    from recipes.train_2191bc import build_config as build_2191bc
+    from teapottrainer.modeling_teapot import llama_parameter_count
+
+    snapshot = json.loads(Path("recipes/2191bc.json").read_text(encoding="utf-8"))
+    config = build_2191bc()
+    assert snapshot["id"] == "2191bc"
+    assert snapshot["run_name"] == "teapot-SmolLM2-135M-2191bc"
+    assert snapshot["model"]["hidden_size"] == 768
+    assert snapshot["model"]["num_hidden_layers"] == 16
+    assert snapshot["model"]["num_attention_heads"] == 12
+    assert snapshot["model"]["num_key_value_heads"] == 4
+    assert snapshot["model"]["head_dim"] == 64
+    assert snapshot["model"]["intermediate_size"] == 2048
+    assert snapshot["model"]["vocab_size"] == 49152
+    assert snapshot["model"]["lm_parameters"] == 138_437_376
+    assert snapshot["pretrain"]["token_budget"] == 66_000_000_000
+    assert snapshot["pretrain"]["lr"] == 0.003
+    assert snapshot["pretrain"]["checkpoint_every_tokens"] == 3_000_000_000
+    assert snapshot["sft_probe"]["token_budget"] == 126_500_000
+    assert snapshot["sft_probe"]["cadence_tokens"] == 3_000_000_000
+    assert snapshot["schedule"]["peak_lr"] == 0.003
+    assert snapshot["optimizer"]["betas"] == [0.9, 0.95]
+    assert snapshot["optimizer"]["eps"] == 1e-8
+    assert snapshot["optimizer"]["weight_decay"] == 0.1
+    assert snapshot["optimizer"]["weight_decay_1d"] == 0.0
+
+    assert config.model.layers == 16
+    assert config.model.hidden_size == 768
+    assert config.model.heads == 12
+    assert config.model.kv_heads == 4
+    assert config.model.intermediate == 2048
+    assert config.lr == 3e-3
+    assert config.eval_every_tokens == 3_000_000_000
+    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 66_000_000_000
+    assert sum(spec.target_tokens for spec in config.bridge_datasets) == 4_000_000_000
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 126_500_000
+    assert [phase.name for phase in config.phases] == ["pretrain", "bridge", "sft"]
+    assert config.phases[0].checkpoint.every_tokens == 3_000_000_000
+    assert config.phases[2].token_budget == 126_500_000
+    assert llama_parameter_count(49152, 768, 16, 12, 4, 2048) == snapshot["model"]["lm_parameters"]
+    mix = [(row["source"], row["subset"], row["target_tokens"]) for row in snapshot["pretrain"]["mix"]]
+    live = [(spec.source.name, spec.source.subset, spec.target_tokens) for spec in config.pretrain_datasets]
+    assert mix == live
+    probe = [
+        (
+            spec.source.name,
+            spec.source.subset,
+            spec.source.split,
+            None if spec.source.chat_template_fn is None else spec.source.chat_template_fn.__name__,
+            spec.target_tokens,
+            spec.weight,
+        )
+        for spec in config.sft_datasets
+    ]
+    frozen = [
+        (row["source"], row["subset"], row["split"], row["template"], row["target_tokens"], row["weight"])
+        for row in snapshot["sft_probe"]["mix"]
+    ]
+    assert probe == frozen
+    assert sum(row["target_tokens"] for row in snapshot["sft_probe"]["mix"]) == 126_500_000
+    from train import build_config as build_500m
+    next_run = build_500m()
+    next_probe = [
+        (
+            spec.source.name,
+            spec.source.subset,
+            spec.source.split,
+            None if spec.source.chat_template_fn is None else spec.source.chat_template_fn.__name__,
+            spec.target_tokens,
+            spec.weight,
+        )
+        for spec in next_run.sft_datasets
+    ]
+    assert next_probe == frozen
+    assert next_run.eval_every_tokens == 20_000_000_000
 
 
 def test_a_different_phase_budget_changes_the_run_directory():
