@@ -4,7 +4,10 @@ import train_clean_sft as clean
 from train_clean_sft import (
     AGENT_SYSTEM,
     EVAL_EVERY_TOKENS,
+    EXPLORE_REWRITE_SYSTEM,
     EXPLORE_TOKENS,
+    FALSE_REFUSAL_WEIGHT,
+    UNANS_ABSTAIN_WEIGHT,
     FINEWEB_TOKENS,
     HARDNEG_TOKENS,
     HOTPOT_TOKENS,
@@ -24,6 +27,7 @@ from train_clean_sft import (
     build_config,
     collapse_reasons,
     format_explore_rewrite,
+    format_explore_rewrite_eval,
     format_synthqa_agent_answerable,
     format_ultrachat_fit,
     freeze_embedder_clean_r1,
@@ -146,17 +150,24 @@ def test_json_rows_dropped_from_synthqa_train():
 
 def test_explore_rewrite_formatter_fits():
     clean._TOKENIZER = None
+    near = {
+        "instruction": "Rewrite this sentence to make it more professional for a business report.",
+        "input": "Our team worked very hard to complete the project on time, despite several setbacks.",
+        "output": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
+    }
+    assert format_explore_rewrite(near) is None
     pair = format_explore_rewrite(
         {
             "instruction": "Rewrite this sentence to make it more professional for a business report.",
             "input": "Our team worked very hard to complete the project on time, despite several setbacks.",
-            "output": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
+            "output": "The group finished the assignment punctually in the face of delays.",
         }
     )
     assert pair is not None
     prompt, answer = pair[-1]
     assert "professional" in prompt
-    assert "diligently" in answer
+    assert EXPLORE_REWRITE_SYSTEM in prompt
+    assert "punctually" in answer
     assert format_explore_rewrite({"instruction": "x", "input": "y", "output": ""}) is None
 
 
@@ -228,6 +239,74 @@ def test_combined_score_prefers_low_false_refusal():
     strong["smoltalk/smol-summarize/train/rouge_l"] = 0.4
     strong["smoltalk/smol-summarize/train/loss"] = 0.8
     assert clean.combined_score(strong) > clean.combined_score(weak)
+    assert FALSE_REFUSAL_WEIGHT >= UNANS_ABSTAIN_WEIGHT
+    assert FALSE_REFUSAL_WEIGHT == 3
+    assert UNANS_ABSTAIN_WEIGHT == 1
+
+
+def test_combined_score_penalizes_false_refusal_at_least_as_much_as_unans():
+    """40M beat 20M under 1:1 weights because unans jumped while F1 fell."""
+    ckpt_20m = {
+        "synthqa/test/answerable_f1_no_json": 0.36616197177295257,
+        "synthqa/test/answerable_f1_summarization": 0.3308051463473358,
+        "synthqa/test/answerable_abstain": 0.14720812182741116,
+        "synthqa/test/unanswerable_abstain": 0.325,
+        "squad_v2/validation/answerable_f1": 0.42941161497314745,
+        "squad_v2/validation/answerable_abstain": 0.27,
+        "squad_v2/validation/unanswerable_abstain": 0.39,
+        "hotpot_qa/distractor/validation/f1": 0.5270042113384149,
+        "teapot-chat/train/chat_f1": 0.2863494755313435,
+        "smoltalk/smol-summarize/train/rouge_l": 0.3518989662129014,
+        "smoltalk/smol-summarize/train/loss": 1.3024514932185411,
+        "smoltalk/smol-rewrite/train/rouge_l": 0.40093676421898755,
+        "smoltalk/smol-rewrite/train/loss": 1.1723095513880253,
+        "Explore_Instruct_Rewriting_32k/train/rouge_l": 0.2926823175586886,
+        "Explore_Instruct_Rewriting_32k/train/loss": 1.8815478198230267,
+    }
+    ckpt_40m = {
+        "synthqa/test/answerable_f1_no_json": 0.2901791727201963,
+        "synthqa/test/answerable_f1_summarization": 0.2355586986283167,
+        "synthqa/test/answerable_abstain": 0.29949238578680204,
+        "synthqa/test/unanswerable_abstain": 0.725,
+        "squad_v2/validation/answerable_f1": 0.34939303751803746,
+        "squad_v2/validation/answerable_abstain": 0.425,
+        "squad_v2/validation/unanswerable_abstain": 0.63,
+        "hotpot_qa/distractor/validation/f1": 0.5641801513039661,
+        "teapot-chat/train/chat_f1": 0.3797761602390462,
+        "smoltalk/smol-summarize/train/rouge_l": 0.40729343185291883,
+        "smoltalk/smol-summarize/train/loss": 1.0671654678881168,
+        "smoltalk/smol-rewrite/train/rouge_l": 0.4403213506260022,
+        "smoltalk/smol-rewrite/train/loss": 1.0598811581730843,
+        "Explore_Instruct_Rewriting_32k/train/rouge_l": 0.3064521465947955,
+        "Explore_Instruct_Rewriting_32k/train/loss": 1.80534265935421,
+    }
+    assert clean.combined_score(ckpt_20m) > clean.combined_score(ckpt_40m)
+
+
+def test_explore_filters_near_copy_gold_and_adds_system():
+    near = {
+        "instruction": "Rewrite this sentence.",
+        "input": "The cat sat on the mat and looked around.",
+        "output": "The cat sat on the mat and looked around.",
+    }
+    assert format_explore_rewrite(near) is None
+    kept_eval = format_explore_rewrite_eval(near)
+    assert kept_eval is not None
+    prompt, _ = kept_eval[-1]
+    assert EXPLORE_REWRITE_SYSTEM in prompt
+    assert AGENT_SYSTEM not in prompt
+    rewrite = {
+        "instruction": "Make this more formal.",
+        "input": "hey the cat sat on the mat",
+        "output": "The feline rested upon the rug.",
+    }
+    kept = format_explore_rewrite(rewrite)
+    assert kept is not None
+    prompt, answer = kept[-1]
+    assert EXPLORE_REWRITE_SYSTEM in prompt
+    assert "Do not copy the input unchanged." in prompt
+    assert AGENT_SYSTEM not in prompt
+    assert answer == "The feline rested upon the rug."
 
 
 def test_rouge_l_local_not_in_scorer():

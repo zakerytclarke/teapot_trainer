@@ -64,7 +64,7 @@ from teapottrainer.formatting import (
     render_message_pairs,
     render_prompt,
 )
-from teapottrainer.metrics import best_span_scores, is_abstention
+from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap
 
 INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
@@ -97,6 +97,11 @@ SUMMARIZE_SYSTEM = (
     "Summarize the input text. The source text is provided; never refuse and never "
     "say the context does not contain the answer."
 )
+EXPLORE_REWRITE_SYSTEM = "Rewrite as instructed. Do not copy the input unchanged."
+# False-refusal terms are included twice as often as unans-abstain terms so
+# over-refusal cannot beat usefulness in sft_best_combined.
+FALSE_REFUSAL_WEIGHT = 3
+UNANS_ABSTAIN_WEIGHT = 1
 
 # Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
 UNANS_PASSES = 20
@@ -601,21 +606,29 @@ def format_teapot_fit(row: dict) -> tuple[str, str] | None:
     return pair
 
 
-def format_explore_rewrite(row: dict) -> list[tuple[str, str]] | None:
+def format_explore_rewrite(row: dict, *, filter_near_copy: bool = True) -> list[tuple[str, str]] | None:
     instruction = str(row.get("instruction") or "").strip()
     source = str(row.get("input") or "").strip()
     answer = str(row.get("output") or "").strip()
     if not instruction or not answer:
         return None
+    if filter_near_copy and source and token_f1(answer, source) >= 0.50:
+        return None
     user = f"{instruction}\n\n{source}" if source else instruction
     return format_ultrachat_fit(
         {
             "messages": [
+                {"role": "system", "content": EXPLORE_REWRITE_SYSTEM},
                 {"role": "user", "content": user},
                 {"role": "assistant", "content": answer},
             ]
         }
     )
+
+
+def format_explore_rewrite_eval(row: dict) -> list[tuple[str, str]] | None:
+    """Eval keeps near-copy golds so copy_input is measured on the real mix."""
+    return format_explore_rewrite(row, filter_near_copy=False)
 
 
 SYNTHQA_AGENT_ANS = SYNTHQA.formatted(format_synthqa_agent_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
@@ -643,7 +656,7 @@ EXPLORE_REWRITE = DatasetSourceConfig(
 ).formatted(format_explore_rewrite, token_loss_weight_fn=_STOP_WEIGHT, metric="sft_loss")
 SUMMARIZE_EVAL = SUMMARIZE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
-EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite, role="eval_cached")
+EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
 # Rebalanced after the 20M false-refusal wash. Hard-neg 3%. SynthQA unans and
@@ -1059,16 +1072,25 @@ def combined_score(flat: dict[str, float]) -> float:
             return 0.0
         return math.exp(-0.5 * get(key))
 
-    parts = [
+    usefulness = [
         get("synthqa/test/answerable_f1_no_json", get("synthqa/test/answerable_f1")),
         get("synthqa/test/answerable_f1_summarization"),
         get("squad_v2/validation/answerable_f1"),
         get("hotpot_qa/distractor/validation/f1"),
         get("teapot-chat/train/chat_f1"),
-        1.0 - get("synthqa/test/answerable_abstain", 1.0),
-        1.0 - get("squad_v2/validation/answerable_abstain", 1.0),
-        get("synthqa/test/unanswerable_abstain"),
-        get("squad_v2/validation/unanswerable_abstain"),
+    ]
+    # Weight false-refusal (1 - answerable_abstain) at least as heavily as unans
+    # reward. Equal 1:1 let 40M beat 20M because unans jumped +0.40 while
+    # answerable F1 fell.
+    false_refusal = (
+        [1.0 - get("synthqa/test/answerable_abstain", 1.0)] * FALSE_REFUSAL_WEIGHT
+        + [1.0 - get("squad_v2/validation/answerable_abstain", 1.0)] * FALSE_REFUSAL_WEIGHT
+    )
+    unans = (
+        [get("synthqa/test/unanswerable_abstain")] * UNANS_ABSTAIN_WEIGHT
+        + [get("squad_v2/validation/unanswerable_abstain")] * UNANS_ABSTAIN_WEIGHT
+    )
+    writing = [
         get("smoltalk/smol-summarize/train/rouge_l"),
         get("smoltalk/smol-rewrite/train/rouge_l"),
         get("Explore_Instruct_Rewriting_32k/train/rouge_l"),
@@ -1076,6 +1098,7 @@ def combined_score(flat: dict[str, float]) -> float:
         loss_term("smoltalk/smol-rewrite/train/loss"),
         loss_term("Explore_Instruct_Rewriting_32k/train/loss"),
     ]
+    parts = usefulness + false_refusal + unans + writing
     return sum(parts) / len(parts)
 
 
