@@ -26,6 +26,7 @@ from train_clean_sft import (
     format_synthqa_agent_answerable,
     format_ultrachat_fit,
     freeze_embedder_clean_r1,
+    qna_abstain_share,
     rouge_l_f1,
     set_reasoning_effort_clean_r1,
 )
@@ -80,16 +81,36 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
 
     assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
-    assert abs(SQUAD_ANS_TOKENS - 2 * SQUAD_UNANS_TOKENS) <= 1
-    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 26_000_000
-    assert ULTRACHAT_TOKENS == 88_000_000
+    assert SYNTHQA_ANS_TOKENS == 20_000_000
+    assert SYNTHQA_CONTRAST_TOKENS == 1_000_000
+    assert SQUAD_UNANS_TOKENS == 8_666_667
+    assert SQUAD_ANS_TOKENS == 20_333_333
+    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 29_000_000
+    assert ULTRACHAT_TOKENS == TOKEN_BUDGET - (
+        SYNTHQA_ANS_TOKENS
+        + SYNTHQA_UNANS_TOKENS
+        + SYNTHQA_CONTRAST_TOKENS
+        + HARDNEG_TOKENS
+        + SQUAD_ANS_TOKENS
+        + SQUAD_UNANS_TOKENS
+        + HOTPOT_TOKENS
+        + TEAPOT_TOKENS
+        + FINEWEB_TOKENS
+        + SUMMARIZE_TOKENS
+        + REWRITE_TOKENS
+        + EXPLORE_TOKENS
+    )
     assert SUMMARIZE_TOKENS == 8_000_000
     assert REWRITE_TOKENS == 4_000_000
     assert EXPLORE_TOKENS == 4_000_000
     assert FINEWEB_TOKENS == 12_000_000
-    assert HOTPOT_TOKENS == 14_000_000
-    assert HARDNEG_TOKENS == 16_000_000
+    assert HOTPOT_TOKENS == 17_000_000
+    assert HARDNEG_TOKENS == 6_000_000
     assert TEAPOT_TOKENS <= 8_000_000
+    abstain, qna, share = qna_abstain_share()
+    assert 0.18 <= share <= 0.26
+    eval_roles = {spec.source.role for spec in phase.eval_datasets}
+    assert "eval_cached" in eval_roles
 
     eval_names = {(spec.source.name, spec.source.split, spec.source.subset) for spec in phase.eval_datasets}
     assert ("teapotai/synthqa", "test", None) in eval_names
