@@ -90,9 +90,9 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
     assert SYNTHQA_ANS_TOKENS == 20_000_000
     assert SYNTHQA_CONTRAST_TOKENS == 1_000_000
-    assert SQUAD_UNANS_TOKENS == 8_666_667
-    assert SQUAD_ANS_TOKENS == 20_333_333
-    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 29_000_000
+    assert SQUAD_UNANS_TOKENS == 5_400_000
+    assert SQUAD_ANS_TOKENS == 27_600_000
+    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 33_000_000
     assert ULTRACHAT_TOKENS == TOKEN_BUDGET - (
         SYNTHQA_ANS_TOKENS
         + SYNTHQA_UNANS_TOKENS
@@ -112,10 +112,10 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert EXPLORE_TOKENS == 4_000_000
     assert FINEWEB_TOKENS == 12_000_000
     assert HOTPOT_TOKENS == 17_000_000
-    assert HARDNEG_TOKENS == 6_000_000
+    assert HARDNEG_TOKENS == 2_000_000
     assert TEAPOT_TOKENS <= 8_000_000
     abstain, qna, share = qna_abstain_share()
-    assert 0.18 <= share <= 0.26
+    assert 0.14 <= share <= 0.16
     eval_roles = {spec.source.role for spec in phase.eval_datasets}
     assert "eval_cached" in eval_roles
 

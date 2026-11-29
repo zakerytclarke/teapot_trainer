@@ -98,7 +98,7 @@ SUMMARIZE_SYSTEM = (
     "say the context does not contain the answer."
 )
 EXPLORE_REWRITE_SYSTEM = "Rewrite as instructed. Do not copy the input unchanged."
-# False-refusal terms are included twice as often as unans-abstain terms so
+# False-refusal terms are included three times as often as unans-abstain terms so
 # over-refusal cannot beat usefulness in sft_best_combined.
 FALSE_REFUSAL_WEIGHT = 3
 UNANS_ABSTAIN_WEIGHT = 1
@@ -659,17 +659,19 @@ REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# Rebalanced after the 20M false-refusal wash. Hard-neg 3%. SynthQA unans and
-# SQuAD unans stay (same-context pairs). Contrast cut so abstain is ~20-25% of QnA.
-# Freed hard-neg tokens plus the contrast cut go to answerable SynthQA / SQuAD / Hotpot.
+# 60M restart: SQuAD false-refusal climbed 0.270→0.425→0.555, so a 3M unans
+# shift is too small. Abstain targets ~15% of QnA. Cut SQuAD unans and hard-neg
+# first; keep SynthQA unans (false-refusal milder). Freed tokens → SQuAD ans.
+# If SQuAD answerable_abstain is still rising at 40M of this run, cut again
+# immediately — do not ride.
 SYNTHQA_ANS_TOKENS = 20_000_000
-SYNTHQA_UNANS_TOKENS = 1_610_780
+SYNTHQA_UNANS_TOKENS = 3_006_220
 SYNTHQA_CONTRAST_TOKENS = 1_000_000
-HARDNEG_SQUAD_TOKENS = 4_000_000
-HARDNEG_HOTPOT_TOKENS = 2_000_000
+HARDNEG_SQUAD_TOKENS = 1_000_000
+HARDNEG_HOTPOT_TOKENS = 1_000_000
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
-SQUAD_ANS_TOKENS = 20_333_333
-SQUAD_UNANS_TOKENS = 8_666_667
+SQUAD_ANS_TOKENS = 27_600_000
+SQUAD_UNANS_TOKENS = 5_400_000
 HOTPOT_TOKENS = 17_000_000
 TEAPOT_TOKENS = 8_000_000
 FINEWEB_TOKENS = 12_000_000
@@ -771,7 +773,8 @@ def lock_mix(tokenizer) -> None:
     """Cap small families so they cannot retire. Slack to UltraChat.
 
     Do not reset SynthQA ans back to a 2:1 family split — that plus 16M hard-neg
-    put abstain targets at ~38% of QnA and washed the 20M checkpoint.
+    put abstain targets at ~38% of QnA and washed the 20M checkpoint. Keep
+    SynthQA unans; this restart cuts SQuAD unans and hard-neg to ~15% of QnA.
     """
     global SYNTHQA_UNANS_TOKENS, HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
 
@@ -1079,9 +1082,9 @@ def combined_score(flat: dict[str, float]) -> float:
         get("hotpot_qa/distractor/validation/f1"),
         get("teapot-chat/train/chat_f1"),
     ]
-    # Weight false-refusal (1 - answerable_abstain) at least as heavily as unans
-    # reward. Equal 1:1 let 40M beat 20M because unans jumped +0.40 while
-    # answerable F1 fell.
+    # Weight false-refusal (1 - answerable_abstain) 3× vs unans 1× per dataset.
+    # 1:1 and 2:1 both let 40M beat 20M because unans jumped +0.40 while
+    # answerable F1 fell. 3:1 is the smallest integer ratio that prefers 20M.
     false_refusal = (
         [1.0 - get("synthqa/test/answerable_abstain", 1.0)] * FALSE_REFUSAL_WEIGHT
         + [1.0 - get("squad_v2/validation/answerable_abstain", 1.0)] * FALSE_REFUSAL_WEIGHT
