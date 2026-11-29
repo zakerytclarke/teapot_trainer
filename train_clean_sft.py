@@ -140,6 +140,13 @@ def _fits(prompt: str, answer: str) -> bool:
     return bool(prompt.strip()) and bool((answer or "").strip()) and _raw_len(prompt, answer) <= SEQ_LEN
 
 
+def _fits_est(prompt: str, answer: str) -> bool:
+    """Cheap packing trial. ~3 chars/token with slack so the final _fits still holds."""
+    if not prompt.strip() or not (answer or "").strip():
+        return False
+    return (len(prompt) + len(answer) + 16) // 3 <= SEQ_LEN - 64
+
+
 def _index_squad() -> None:
     global _SQUAD_BY_TITLE, _SQUAD_ALL
     if _SQUAD_ALL is not None:
@@ -215,7 +222,7 @@ def _pack_fit(
         return _rag_prompt(ctx, question, system)
 
     if include_gold:
-        if not gold or not _fits(prompt_for(gold), answer):
+        if not gold or not _fits_est(prompt_for(gold), answer):
             _FIT_SKIPS += 1
             return None
     _index_squad()
@@ -231,7 +238,7 @@ def _pack_fit(
     tail = [gold] if include_gold and gold else []
     for passage in hard:
         trial = "\n\n".join(accepted + [passage] + tail)
-        if _fits(prompt_for(trial), answer):
+        if _fits_est(prompt_for(trial), answer):
             accepted.append(passage)
     rng = random.Random(hashlib.sha256(f"{(gold or '')[:400]}|{salt}".encode()).digest())
     n_random = rng.randint(1, 2)
@@ -245,7 +252,7 @@ def _pack_fit(
         if added >= n_random:
             break
         trial = "\n\n".join(accepted + [passage] + tail)
-        if _fits(prompt_for(trial), answer):
+        if _fits_est(prompt_for(trial), answer):
             accepted.append(passage)
             added += 1
     ctx = "\n\n".join(accepted + tail)
@@ -438,8 +445,8 @@ def format_ultrachat_fit(row: dict) -> list[tuple[str, str]] | None:
             _FIT_SKIPS += 1
             return None
         prompt, answer = pairs[-1]
-        if _fits(prompt, answer):
-            kept = [(p, a) for p, a in pairs if _fits(p, a)]
+        if _fits_est(prompt, answer) and _fits(prompt, answer):
+            kept = [(p, a) for p, a in pairs if _fits_est(p, a)]
             if not kept:
                 _FIT_SKIPS += 1
                 return None
