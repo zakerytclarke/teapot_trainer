@@ -1406,6 +1406,17 @@ class CleanSftTrainer(TeapotTrainer):
                 for pred, (_, gold, source) in zip(preds, items)
             ]
             out[f"{prefix}/copy_input"] = sum(copies) / len(copies)
+            from teapottrainer.metrics import token_f1 as _token_f1
+            gold_copies = [
+                1.0 if (source and _token_f1(gold, source) >= 0.80) else 0.0
+                for _, gold, source in items
+            ]
+            pred_near = [
+                1.0 if (source and _token_f1(pred, source) >= 0.80) else 0.0
+                for pred, (_, _, source) in zip(preds, items)
+            ]
+            out[f"{prefix}/gold_copy_input"] = sum(gold_copies) / len(gold_copies)
+            out[f"{prefix}/pred_copy_input_f1"] = sum(pred_near) / len(pred_near)
             refused_n = int(sum(refusals))
             copy_n = int(sum(copies))
             print(
@@ -1537,6 +1548,8 @@ class CleanSftTrainer(TeapotTrainer):
                 "smoltalk/smol-summarize/train/copy_input",
                 "smoltalk/smol-rewrite/train/copy_input",
                 "Explore_Instruct_Rewriting_32k/train/copy_input",
+                "Explore_Instruct_Rewriting_32k/train/gold_copy_input",
+                "Explore_Instruct_Rewriting_32k/train/pred_copy_input_f1",
                 "smoltalk/smol-rewrite/train/pred_gold_len_ratio",
                 "synthqa/test/mean_pred_words",
                 "smoltalk/smol-summarize/train/mean_pred_words",
