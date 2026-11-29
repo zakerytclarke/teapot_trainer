@@ -63,6 +63,7 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "format_synthqa_agent_unanswerable" in names
     assert "format_synthqa_agent_contrastive" in names
     assert "format_hardneg_squad" in names
+    assert "format_hardneg_hotpot" in names
     assert "format_squad_span_answerable" in names
     assert "format_squad_span_unanswerable" in names
     assert "format_hotpot_span" in names
@@ -87,7 +88,7 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert EXPLORE_TOKENS == 4_000_000
     assert FINEWEB_TOKENS == 12_000_000
     assert HOTPOT_TOKENS == 14_000_000
-    assert HARDNEG_TOKENS >= 0
+    assert HARDNEG_TOKENS == 16_000_000
     assert TEAPOT_TOKENS <= 8_000_000
 
     eval_names = {(spec.source.name, spec.source.split, spec.source.subset) for spec in phase.eval_datasets}

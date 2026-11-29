@@ -430,6 +430,24 @@ def format_hardneg_squad(row: dict) -> tuple[str, str] | None:
     )
 
 
+def format_hardneg_hotpot(row: dict) -> tuple[str, str] | None:
+    """Gold supporting paragraphs removed; Hotpot distractors kept. Abstain."""
+    supporting, distractors = _hotpot_parts(row)
+    question = str(row.get("question") or "").strip()
+    if not supporting or not distractors or not question:
+        return None
+    gold = "\n\n".join(supporting)
+    return _pack_fit(
+        AGENT_SYSTEM,
+        gold,
+        question,
+        ABSTAIN_TEXT,
+        salt=f"hardneg-hotpot|{question}",
+        extra_hard=distractors,
+        include_gold=False,
+    )
+
+
 def format_ultrachat_fit(row: dict) -> list[tuple[str, str]] | None:
     """Drop oldest turns until the last assistant turn fits in 2048."""
     global _FIT_SKIPS
@@ -503,6 +521,7 @@ SQUAD_SPAN_EVAL = SQUAD_V2.model_copy(update={"split": "validation"}).formatted(
 HOTPOT_SPAN = HOTPOT.formatted(format_hotpot_span, token_loss_weight_fn=_SPAN_WEIGHT)
 HOTPOT_SPAN_EVAL = HOTPOT_VAL.formatted(format_hotpot_span_eval, token_loss_weight_fn=_SPAN_WEIGHT)
 HARDNEG_SQUAD = SQUAD_V2.formatted(format_hardneg_squad, token_loss_weight_fn=_SPAN_WEIGHT)
+HARDNEG_HOTPOT = HOTPOT.formatted(format_hardneg_hotpot, token_loss_weight_fn=_SPAN_WEIGHT)
 TEAPOT_AGENT = teapot_chat.train.formatted(format_teapot_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_FIT = ULTRACHAT.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_EVAL = ultrachat.test.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
@@ -518,7 +537,9 @@ EXPLORE_REWRITE = DatasetSourceConfig(
 SYNTHQA_ANS_TOKENS = 13_333_333
 SYNTHQA_UNANS_TOKENS = 1_610_780
 SYNTHQA_CONTRAST_TOKENS = 5_055_887
-HARDNEG_TOKENS = 16_000_000
+HARDNEG_SQUAD_TOKENS = 10_000_000
+HARDNEG_HOTPOT_TOKENS = 6_000_000
+HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
 SQUAD_ANS_TOKENS = 17_333_333
 SQUAD_UNANS_TOKENS = 8_666_667
 HOTPOT_TOKENS = 14_000_000
@@ -600,10 +621,11 @@ def lock_mix(tokenizer) -> None:
     SYNTHQA_ANS_TOKENS = ans_target
     SYNTHQA_CONTRAST_TOKENS = max(0, abstain_target - SYNTHQA_UNANS_TOKENS)
 
-    agent_ans = SYNTHQA_ANS_TOKENS + TEAPOT_TOKENS
-    agent_abstain_have = SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS
-    desired_hardneg = int(agent_ans / 2 - agent_abstain_have)
-    HARDNEG_TOKENS = max(0, min(16_000_000, desired_hardneg))
+    # Hard-neg is SQuAD+Hotpot with gold removed. Tens of thousands of rows;
+    # it does not hit an epoch cap. Keep the planned 16M / 8% and take it
+    # from UltraChat. Do not shrink it to satisfy 2:1 — that 2:1 is only
+    # inside the SynthQA family.
+    HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
 
     used = (
         SYNTHQA_ANS_TOKENS
@@ -642,7 +664,8 @@ def print_mix() -> None:
         print(f"  {name}: {tokens:,} ({pct:.1f}%)")
     print(
         f"  synthqa parts ans={SYNTHQA_ANS_TOKENS:,} unans={SYNTHQA_UNANS_TOKENS:,} "
-        f"contrast={SYNTHQA_CONTRAST_TOKENS:,}; squad ans={SQUAD_ANS_TOKENS:,} unans={SQUAD_UNANS_TOKENS:,}"
+        f"contrast={SYNTHQA_CONTRAST_TOKENS:,}; squad ans={SQUAD_ANS_TOKENS:,} unans={SQUAD_UNANS_TOKENS:,}; "
+        f"hardneg squad={HARDNEG_SQUAD_TOKENS:,} hotpot={HARDNEG_HOTPOT_TOKENS:,}"
     )
 
 
@@ -655,7 +678,8 @@ def _mix_datasets() -> list[DatasetSpec]:
         DatasetSpec(source=SYNTHQA_AGENT_ANS, target_tokens=SYNTHQA_ANS_TOKENS, weight=max(SYNTHQA_ANS_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=SYNTHQA_AGENT_UNANS, target_tokens=SYNTHQA_UNANS_TOKENS, weight=max(SYNTHQA_UNANS_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=SYNTHQA_AGENT_CONTRAST, target_tokens=SYNTHQA_CONTRAST_TOKENS, weight=max(SYNTHQA_CONTRAST_TOKENS / 1_000_000, 0.01)),
-        DatasetSpec(source=HARDNEG_SQUAD, target_tokens=HARDNEG_TOKENS, weight=max(HARDNEG_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=HARDNEG_SQUAD, target_tokens=HARDNEG_SQUAD_TOKENS, weight=HARDNEG_SQUAD_TOKENS / 1_000_000),
+        DatasetSpec(source=HARDNEG_HOTPOT, target_tokens=HARDNEG_HOTPOT_TOKENS, weight=HARDNEG_HOTPOT_TOKENS / 1_000_000),
         DatasetSpec(source=SQUAD_SPAN_ANS, target_tokens=SQUAD_ANS_TOKENS, weight=SQUAD_ANS_TOKENS / 1_000_000),
         DatasetSpec(source=SQUAD_SPAN_UNANS, target_tokens=SQUAD_UNANS_TOKENS, weight=SQUAD_UNANS_TOKENS / 1_000_000),
         DatasetSpec(source=HOTPOT_SPAN, target_tokens=HOTPOT_TOKENS, weight=HOTPOT_TOKENS / 1_000_000),
