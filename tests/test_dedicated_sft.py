@@ -33,8 +33,9 @@ def _names(specs):
 def test_dedicated_sft_is_500m_from_63b_base_not_probe():
     config = build_config()
     assert config.init_from == INIT_FROM
-    assert "pretrain_63000018944tok" in config.init_from
+    assert "sft_250039453tok_r1" in config.init_from
     assert not config.init_from.endswith("_sft")
+    assert "pretrain_63000018944tok_sft" not in config.init_from
     assert config.compile is False
     assert config.lr == 6e-4
     assert config.sft_lr == 6e-4
@@ -45,7 +46,7 @@ def test_dedicated_sft_is_500m_from_63b_base_not_probe():
 
     phase = config.phases[0]
     assert phase.name == "sft"
-    assert phase.token_budget == 500_000_000
+    assert phase.token_budget == 250_000_000
     assert phase.lr == 6e-4
     assert phase.compile is False
     assert phase.eval_during is True
@@ -53,16 +54,18 @@ def test_dedicated_sft_is_500m_from_63b_base_not_probe():
     assert phase.task_eval is False
     assert phase.save is True
     assert phase.checkpoint.every_tokens == 250_000_000
-    assert sum(spec.target_tokens for spec in phase.datasets) == 500_000_000
+    # Writing frozen: remaining mix is 440M targets scaled to 250M remainder.
+    assert sum(spec.target_tokens for spec in phase.datasets) == 440_000_000
 
     train = _names(phase.datasets)
     assert ("HuggingFaceH4/ultrachat_200k", None, "train_sft", "messages_format", 82_500_000, 4.0) in train
     assert ("teapotai/synthqa", None, "train", "format_synthqa_unanswerable", 15_000_000, 4.0) in train
-    assert ("HuggingFaceTB/smoltalk", "smol-summarize", "train", "messages_format", 30_000_000, 4.0) in train
-    assert ("HuggingFaceTB/smoltalk", "smol-rewrite", "train", "messages_format", 30_000_000, 4.0) in train
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "train", "format_apigen_aliased", 60_000_000, 4.0) in train
     assert ("openai/gsm8k", "main", "train", "format_gsm8k", 20_000_000, 1.0) in train
     assert ("HuggingFaceFW/fineweb-edu", None, "train", None, 25_000_000, 1.0) in train
+    train_subsets = {row[1] for row in train}
+    assert "smol-summarize" not in train_subsets
+    assert "smol-rewrite" not in train_subsets
 
     train_keys = {(row[0], row[1], row[3]) for row in train}
     assert ("nvidia/When2Call", "train_sft", "format_when2call_ask") not in train_keys
@@ -79,6 +82,9 @@ def test_dedicated_sft_is_500m_from_63b_base_not_probe():
     assert ("HuggingFaceH4/ultrachat_200k", "test_sft") in eval_names
     assert ("nvidia/When2Call", "mcq") in eval_names
     assert ("openai/gsm8k", "test") in eval_names
+    eval_subsets = {getattr(spec.source, "subset", None) for spec in phase.eval_datasets}
+    assert "smol-summarize" in eval_subsets
+    assert "smol-rewrite" in eval_subsets
     assert phase.before_batch[0] is set_reasoning_effort_1_2_4
     assert REASONING_CHOICES == (1, 2, 4)
     assert REASONING_WEIGHTS == (10, 3, 1)

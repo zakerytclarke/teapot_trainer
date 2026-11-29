@@ -1,11 +1,13 @@
 """Dedicated teapot1 SFT from the 63B base. Not the 2191bc probe mix.
 
-Do not edit train.py. This recipe is a new run: 500M tokens from
-pretrain_63000018944tok (base, not _sft). Peak lr 6e-4. Eager. Eval at
-250M then 500M. When2Call is eval-only.
+Do not edit train.py. First 250M ran from pretrain_63000018944tok (base,
+not _sft) with writing in the mix. 250M wash check: SQuAD F1 0.241 vs
+probe 0.650. Writing is frozen: smol-summarize and smol-rewrite train
+shares are 0. Remainder is 250M from the 250M checkpoint (not from 0).
+Peak lr 6e-4. Eager. Eval F1/EM at r=1, 2, and 4. When2Call is eval-only.
 
 Train draws reasoning_effort in {1, 2, 4} with weights 10/3/1 so half of
-wall time is at r=1. Task F1/EM is scored at r=1, 2, and 4.
+wall time is at r=1.
 """
 
 import random
@@ -47,7 +49,8 @@ from teapottrainer import (
 )
 from teapottrainer.trainer import _unwrap
 
-INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
+# 250M wash-check weights (same snapshot as r2/r4). Not the 63B _sft probe.
+INIT_FROM = "runs/teapot-SmolLM2-135M-dcbbef/checkpoints/sft_250039453tok_r1"
 REASONING_CHOICES = (1, 2, 4)
 REASONING_WEIGHTS = (10, 3, 1)
 
@@ -99,19 +102,19 @@ class DedicatedTrainer(TeapotTrainer):
 
 
 def build_config() -> TrainingConfig:
-    # 500M first decision. Interior eval at 250M; phase-end eval at 500M.
+    # Remainder to 500M. Non-writing shares stay; 250M budget scales them.
+    # Phase-end eval at 250M of this stretch (500M total).
     checkpoints = CheckpointRule(every_tokens=250_000_000, every_percent=100.0)
     supervised = TrainingPhase(
         name="sft",
-        token_budget=500_000_000,
+        token_budget=250_000_000,
         datasets=[
             DatasetSpec(source=SYNTHQA_ANSWERABLE, target_tokens=12_500_000, weight=4.0),
             DatasetSpec(source=SYNTHQA_UNANSWERABLE, target_tokens=15_000_000, weight=4.0),
             DatasetSpec(source=SYNTHQA_CONTRASTIVE, target_tokens=12_500_000, weight=4.0),
             DatasetSpec(source=teapot_chat.train, target_tokens=40_000_000, weight=4.0),
             DatasetSpec(source=ultrachat.train, target_tokens=82_500_000, weight=4.0),
-            DatasetSpec(source=SMOLTALK_SUMMARIZE, target_tokens=30_000_000, weight=4.0),
-            DatasetSpec(source=SMOLTALK_REWRITE, target_tokens=30_000_000, weight=4.0),
+            # Writing frozen: smol-summarize / smol-rewrite train shares are 0.
             DatasetSpec(source=SQUAD_V2_ANSWERABLE, target_tokens=45_000_000, weight=1.0),
             DatasetSpec(source=SQUAD_V2_UNANSWERABLE, target_tokens=40_000_000, weight=1.0),
             DatasetSpec(source=SQUAD_V2_CONTRASTIVE, target_tokens=20_000_000, weight=1.0),
