@@ -16,6 +16,7 @@ from train_chat_sft import (
     ULTRACHAT_TOKENS,
     ChatSftTrainer,
     build_config,
+    collapse_reasons,
     set_reasoning_effort_chat_1_2_4,
 )
 
@@ -125,3 +126,33 @@ def test_chat_reasoning_draw_is_only_1_2_4():
     probe = Probe()
     set_reasoning_effort_chat_1_2_4(probe, "pretrain")
     assert probe.config.reasoning_effort == 1
+
+
+def test_collapse_reasons_stops_on_f1_drop_or_loss_uptick():
+    prev = {
+        "synthqa/test/answerable_f1": 0.23,
+        "synthqa/test/loss": 1.17,
+        "teapot-chat/train/chat_f1": 0.335,
+        "teapot-chat/train/loss": 2.33,
+        "squad_v2/validation/answerable_f1": 0.241,
+        "squad_v2/validation/answerable_em": 0.198,
+        "squad_v2/validation/loss": 0.838,
+    }
+    same = dict(prev)
+    assert collapse_reasons(same, prev) == []
+    better = dict(prev)
+    better["synthqa/test/answerable_f1"] = 0.24
+    better["synthqa/test/loss"] = 1.10
+    assert collapse_reasons(better, prev) == []
+    f1_drop = dict(prev)
+    f1_drop["teapot-chat/train/chat_f1"] = 0.19
+    reasons = collapse_reasons(f1_drop, prev)
+    assert any("teapot-chat F1" in row for row in reasons)
+    loss_up = dict(prev)
+    loss_up["squad_v2/validation/loss"] = 0.90
+    reasons = collapse_reasons(loss_up, prev)
+    assert any("squad loss" in row for row in reasons)
+    em_drop = dict(prev)
+    em_drop["squad_v2/validation/answerable_em"] = 0.15
+    reasons = collapse_reasons(em_drop, prev)
+    assert any("squad EM" in row for row in reasons)
