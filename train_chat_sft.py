@@ -5,7 +5,9 @@ no smol-summarize/rewrite. Eval at r=1 every 50M (SynthQA F1+unans,
 teapot-chat F1, SQuAD F1). Train still draws r=1,2,4 at 10/3/1.
 
 Unanswerable is hard-capped well under the 41-restart wall (111 train rows,
-80,539 tok/epoch, 41*epoch=3,302,099). Answerable >= unans+contrast.
+80,539 tok/epoch, 41*epoch=3,302,099). teapot-chat budget is the 41-cap
+(840 train rows, 274,711 tok/epoch, 41*epoch=11,263,151), not 75M.
+UltraChat takes that slack. Answerable >= unans+contrast.
 """
 
 import random
@@ -39,7 +41,21 @@ REASONING_WEIGHTS = (10, 3, 1)
 SYNTHQA_UNANS_TOKENS = 1_200_000
 SYNTHQA_ANSWERABLE_TOKENS = 50_000_000
 SYNTHQA_CONTRASTIVE_TOKENS = 36_300_000
+# 840 teapot-chat train rows * 327.036905 tok. One pass = 274,711.
+# Do not target 75M (that is 273 epochs). Budget is the 41-restart cap.
+TEAPOT_CHAT_TOKENS = 41 * 274_711  # 11,263,151
+FINEWEB_TOKENS = 15_000_000
+SQUAD_ANSWERABLE_TOKENS = 10_000_000
 TOKEN_BUDGET = 250_000_000
+ULTRACHAT_TOKENS = (
+    TOKEN_BUDGET
+    - SYNTHQA_ANSWERABLE_TOKENS
+    - SYNTHQA_UNANS_TOKENS
+    - SYNTHQA_CONTRASTIVE_TOKENS
+    - TEAPOT_CHAT_TOKENS
+    - FINEWEB_TOKENS
+    - SQUAD_ANSWERABLE_TOKENS
+)  # 126,236,849 = 62.5M + (75M - 11,263,151)
 
 
 def set_reasoning_effort_chat_1_2_4(model, phase: str) -> None:
@@ -101,10 +117,22 @@ def build_config() -> TrainingConfig:
                 target_tokens=SYNTHQA_CONTRASTIVE_TOKENS,
                 weight=36.3,
             ),
-            DatasetSpec(source=teapot_chat.train, target_tokens=75_000_000, weight=75.0),
-            DatasetSpec(source=ultrachat.train, target_tokens=62_500_000, weight=62.5),
-            DatasetSpec(source=fineweb_edu.train, target_tokens=15_000_000, weight=15.0),
-            DatasetSpec(source=SQUAD_V2_ANSWERABLE, target_tokens=10_000_000, weight=10.0),
+            DatasetSpec(
+                source=teapot_chat.train,
+                target_tokens=TEAPOT_CHAT_TOKENS,
+                weight=TEAPOT_CHAT_TOKENS / 1_000_000,
+            ),
+            DatasetSpec(
+                source=ultrachat.train,
+                target_tokens=ULTRACHAT_TOKENS,
+                weight=ULTRACHAT_TOKENS / 1_000_000,
+            ),
+            DatasetSpec(source=fineweb_edu.train, target_tokens=FINEWEB_TOKENS, weight=15.0),
+            DatasetSpec(
+                source=SQUAD_V2_ANSWERABLE,
+                target_tokens=SQUAD_ANSWERABLE_TOKENS,
+                weight=10.0,
+            ),
         ],
         eval_datasets=[
             DatasetSpec(source=synthqa.test, target_tokens=200_000),

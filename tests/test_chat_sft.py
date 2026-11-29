@@ -3,13 +3,17 @@
 from collections import Counter
 
 from train_chat_sft import (
+    FINEWEB_TOKENS,
     INIT_FROM,
     REASONING_CHOICES,
     REASONING_WEIGHTS,
+    SQUAD_ANSWERABLE_TOKENS,
     SYNTHQA_ANSWERABLE_TOKENS,
     SYNTHQA_CONTRASTIVE_TOKENS,
     SYNTHQA_UNANS_TOKENS,
+    TEAPOT_CHAT_TOKENS,
     TOKEN_BUDGET,
+    ULTRACHAT_TOKENS,
     ChatSftTrainer,
     build_config,
     set_reasoning_effort_chat_1_2_4,
@@ -71,23 +75,16 @@ def test_chat_sft_mix_from_250m_r1_not_c361db():
 
     teapot = next(row[4] for row in train if row[0] == "teapotai/teapot-chat")
     ultra = next(row[4] for row in train if row[0] == "HuggingFaceH4/ultrachat_200k")
-    assert teapot == 75_000_000
-    assert ultra == 62_500_000
-    assert teapot / TOKEN_BUDGET == 0.30
-    assert ultra / TOKEN_BUDGET == 0.25
-
-    leftover = sum(
-        row[4]
-        for row in train
-        if row[3] not in {
-            "format_synthqa_answerable",
-            "format_synthqa_unanswerable",
-            "format_synthqa_contrastive",
-        }
-        and row[0] not in {"teapotai/teapot-chat", "HuggingFaceH4/ultrachat_200k"}
-    )
+    assert TEAPOT_CHAT_TOKENS == 41 * 274_711 == 11_263_151
+    assert teapot == TEAPOT_CHAT_TOKENS
+    assert ultra == ULTRACHAT_TOKENS == 126_236_849
+    leftover = FINEWEB_TOKENS + SQUAD_ANSWERABLE_TOKENS
     assert leftover == 25_000_000
     assert leftover / TOKEN_BUDGET == 0.10
+    assert (
+        synthqa + teapot + ultra + leftover
+        == TOKEN_BUDGET
+    )
 
     train_subsets = {row[1] for row in train}
     assert "smol-summarize" not in train_subsets
