@@ -3,6 +3,9 @@
 Do not edit train.py. This recipe is a new run: 500M tokens from
 pretrain_63000018944tok (base, not _sft). Peak lr 6e-4. Eager. Eval at
 250M then 500M. When2Call is eval-only.
+
+Train draws reasoning_effort in {1, 2, 4} with weights 10/3/1 so half of
+wall time is at r=1. Task F1/EM is scored at r=1, 2, and 4.
 """
 
 import random
@@ -42,24 +45,57 @@ from teapottrainer import (
     ultrachat,
     when2call,
 )
+from teapottrainer.trainer import _unwrap
 
 INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
+REASONING_CHOICES = (1, 2, 4)
+REASONING_WEIGHTS = (10, 3, 1)
 
 
-def set_reasoning_effort(model, phase: str) -> None:
-    """Assign ``reasoning_effort`` for this batch. Any model config can hold it.
+def set_reasoning_effort_1_2_4(model, phase: str) -> None:
+    """Draw r=1,2,4 with weights 10/3/1. Half of wall time is at r=1.
 
-    Pretrain and eval stay at one pass. A phase named ``sft`` or ending in
-    ``_sft`` draws 1 through 10, half of them at 1.
+    Cost is proportional to r, so 10*1 + 3*2 + 1*4 = 20 units and r=1 is 10/20.
     """
     name = str(phase or "")
     if name == "sft" or name.endswith("_sft"):
-        choices = list(range(1, 11))
-        weights = [9, *([1] * (len(choices) - 1))]
-        effort = int(random.choices(choices, weights=weights, k=1)[0])
+        effort = int(random.choices(REASONING_CHOICES, weights=REASONING_WEIGHTS, k=1)[0])
     else:
         effort = 1
     model.config.reasoning_effort = effort
+
+
+class DedicatedTrainer(TeapotTrainer):
+    """Same loop as TeapotTrainer, with F1/EM scored at r=1, 2, and 4."""
+
+    def run_evaluation_suite(
+        self,
+        model,
+        tokenizer,
+        phase_name: str,
+        global_step: int,
+        update_best: bool = True,
+        metric_group: str = "eval",
+    ):
+        live = _unwrap(model)
+        previous = int(getattr(live.config, "reasoning_effort", 1) or 1)
+        combined: dict[str, float] = {}
+        try:
+            for effort in REASONING_CHOICES:
+                live.config.reasoning_effort = effort
+                part = super().run_evaluation_suite(
+                    model,
+                    tokenizer,
+                    f"{phase_name}_r{effort}",
+                    global_step,
+                    update_best=update_best,
+                    metric_group=metric_group,
+                )
+                for key, value in (part or {}).items():
+                    combined[f"r{effort}/{key}"] = value
+        finally:
+            live.config.reasoning_effort = previous
+        return combined
 
 
 def build_config() -> TrainingConfig:
@@ -108,7 +144,7 @@ def build_config() -> TrainingConfig:
         lr=6e-4,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort],
+        before_batch=[set_reasoning_effort_1_2_4],
         fork=False,
         task_eval=False,
         eval_during=True,
@@ -141,7 +177,7 @@ def build_config() -> TrainingConfig:
 
 def main():
     config = build_config()
-    trainer = TeapotTrainer(config=config)
+    trainer = DedicatedTrainer(config=config)
     trainer.eval_example_cap = 1000
     trainer.lm_eval_batches = 64
     # fresh=False continues checkpoints/resume after a crash. First launch has

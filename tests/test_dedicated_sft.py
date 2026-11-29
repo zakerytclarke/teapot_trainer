@@ -1,6 +1,15 @@
 """Lock the dedicated 63B assistant SFT recipe. train.py is the 2191bc mix."""
 
-from train_dedicated_sft import INIT_FROM, build_config
+from collections import Counter
+
+from train_dedicated_sft import (
+    INIT_FROM,
+    REASONING_CHOICES,
+    REASONING_WEIGHTS,
+    DedicatedTrainer,
+    build_config,
+    set_reasoning_effort_1_2_4,
+)
 
 
 def _names(specs):
@@ -70,3 +79,30 @@ def test_dedicated_sft_is_500m_from_63b_base_not_probe():
     assert ("HuggingFaceH4/ultrachat_200k", "test_sft") in eval_names
     assert ("nvidia/When2Call", "mcq") in eval_names
     assert ("openai/gsm8k", "test") in eval_names
+    assert phase.before_batch[0] is set_reasoning_effort_1_2_4
+    assert REASONING_CHOICES == (1, 2, 4)
+    assert REASONING_WEIGHTS == (10, 3, 1)
+    wall = sum(choice * weight for choice, weight in zip(REASONING_CHOICES, REASONING_WEIGHTS))
+    assert REASONING_CHOICES[0] * REASONING_WEIGHTS[0] / wall == 0.5
+    assert DedicatedTrainer is not None
+
+
+def test_reasoning_draw_is_only_1_2_4():
+    class Probe:
+        def __init__(self):
+            self.config = type("Config", (), {"reasoning_effort": 0})()
+
+    import random
+
+    random.seed(0)
+    counts = Counter()
+    for _ in range(1400):
+        probe = Probe()
+        set_reasoning_effort_1_2_4(probe, "sft")
+        counts[probe.config.reasoning_effort] += 1
+    assert set(counts) == {1, 2, 4}
+    # 10/14 of draws at r=1 (~1000 of 1400). Loose bounds, not a flake hunt.
+    assert 850 <= counts[1] <= 1150
+    probe = Probe()
+    set_reasoning_effort_1_2_4(probe, "pretrain")
+    assert probe.config.reasoning_effort == 1
