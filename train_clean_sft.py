@@ -1502,6 +1502,7 @@ class CleanSftTrainer(TeapotTrainer):
         report = {
             key: float(flat[key])
             for key in (
+                "synthqa/test/loss",
                 "synthqa/test/answerable_f1",
                 "synthqa/test/answerable_f1_no_json",
                 "synthqa/test/answerable_f1_boolean",
@@ -1512,12 +1513,16 @@ class CleanSftTrainer(TeapotTrainer):
                 "synthqa/test/answerable_abstain",
                 "synthqa/test/unanswerable_abstain",
                 "synthqa/test/answerable_f1_answered",
+                "squad_v2/validation/loss",
                 "squad_v2/validation/answerable_f1",
                 "squad_v2/validation/answerable_em",
                 "squad_v2/validation/answerable_abstain",
                 "squad_v2/validation/unanswerable_abstain",
                 "squad_v2/validation/answerable_f1_answered",
+                "hotpot_qa/distractor/validation/loss",
+                "hotpot_qa/distractor/validation/em",
                 "hotpot_qa/distractor/validation/f1",
+                "teapot-chat/train/loss",
                 "teapot-chat/train/chat_f1",
                 "ultrachat_200k/test_sft/loss",
                 "smoltalk/smol-summarize/train/loss",
