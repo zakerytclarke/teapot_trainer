@@ -2,6 +2,7 @@
 
 import train_clean_sft as clean
 from train_clean_sft import (
+    AGENT_SYSTEM,
     EVAL_EVERY_TOKENS,
     EXPLORE_TOKENS,
     FINEWEB_TOKENS,
@@ -26,6 +27,8 @@ from train_clean_sft import (
     format_synthqa_agent_answerable,
     format_ultrachat_fit,
     freeze_embedder_clean_r1,
+    is_copy_input,
+    is_writing_refusal,
     qna_abstain_share,
     rouge_l_f1,
     set_reasoning_effort_clean_r1,
@@ -231,3 +234,50 @@ def test_rouge_l_local_not_in_scorer():
     assert rouge_l_f1("the cat sat", "the cat sat") == 1.0
     assert rouge_l_f1("the cat sat on the mat", "the cat sat") > 0.4
     assert rouge_l_f1("", "hello") == 0.0
+
+
+def test_writing_holdout_prompts_are_not_abstain_system():
+    rewrite = format_ultrachat_fit(
+        {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You're an AI assistant for text re-writing. Rewrite the input text to make it more formal.",
+                },
+                {"role": "user", "content": "hey when was stonehenge built"},
+                {"role": "assistant", "content": "Could you tell me when Stonehenge was built?"},
+            ]
+        }
+    )
+    assert rewrite is not None
+    prompt, _ = rewrite[-1]
+    assert AGENT_SYSTEM not in prompt
+    assert "does not contain the answer" not in prompt
+    assert "text re-writing" in prompt
+    summarize = format_ultrachat_fit(
+        {
+            "messages": [
+                {"role": "system", "content": "Provide a concise summary of the input text."},
+                {"role": "user", "content": "Stonehenge is in Wiltshire."},
+                {"role": "assistant", "content": "Stonehenge is in Wiltshire."},
+            ]
+        }
+    )
+    assert summarize is not None
+    prompt, _ = summarize[-1]
+    assert AGENT_SYSTEM not in prompt
+    assert "does not contain the answer" not in prompt
+    rewrite_sample = next(spec for spec in clean.FIXED_SAMPLES if spec["name"] == "rewrite_formal")
+    assert rewrite_sample.get("system")
+    assert "re-writing" in rewrite_sample["system"]
+    assert AGENT_SYSTEM not in rewrite_sample["system"]
+
+
+def test_writing_refusal_and_copy_input():
+    assert is_writing_refusal("The context does not contain the answer.")
+    assert is_writing_refusal("I apologize, but I don't have information on when stonehenge was built.")
+    assert not is_writing_refusal("Could you tell me when Stonehenge was built?")
+    source = "Our team worked very hard to complete the project on time, despite several setbacks."
+    gold = "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline."
+    assert is_copy_input(source, source, gold)
+    assert not is_copy_input(gold, source, gold)

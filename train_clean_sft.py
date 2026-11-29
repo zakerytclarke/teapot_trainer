@@ -89,6 +89,14 @@ SPAN_SYSTEM = (
     "Answer with the shortest span from the context. "
     f"If the context does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
 )
+REWRITE_SYSTEM = (
+    "You're an AI assistant for text re-writing. Rewrite the input text as instructed "
+    "while maintaining its main points. The source text is provided; never refuse."
+)
+SUMMARIZE_SYSTEM = (
+    "Summarize the input text. The source text is provided; never refuse and never "
+    "say the context does not contain the answer."
+)
 
 # Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
 UNANS_PASSES = 20
@@ -869,8 +877,8 @@ FIXED_SAMPLES = (
     {
         "name": "summarize_nsf",
         "kind": "chat",
+        "system": SUMMARIZE_SYSTEM,
         "user": (
-            "Summarize the following in one sentence:\n\n"
             "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed. "
             "Universities used the backbone for research traffic."
         ),
@@ -879,8 +887,8 @@ FIXED_SAMPLES = (
     {
         "name": "summarize_stonehenge",
         "kind": "chat",
+        "system": SUMMARIZE_SYSTEM,
         "user": (
-            "Summarize the following in one sentence:\n\n"
             "Stonehenge is a prehistoric monument in Wiltshire, England. It was built between "
             "3000 and 2000 BCE and consists of a ring of standing stones, some weighing up to 25 tons."
         ),
@@ -889,16 +897,15 @@ FIXED_SAMPLES = (
     {
         "name": "rewrite_formal",
         "kind": "chat",
-        "user": "Rewrite the following to be more formal:\n\nhey can u tell me when stonehenge was built thanks",
+        "system": "You're an AI assistant for text re-writing. Rewrite the input text to make it more formal while maintaining its main points.",
+        "user": "hey can u tell me when stonehenge was built thanks",
         "gold": "Could you tell me when Stonehenge was built?",
     },
     {
         "name": "rewrite_bullets",
         "kind": "chat",
-        "user": (
-            "Rewrite as a short bullet list:\n\n"
-            "The Kremlin is a fortified complex in Moscow and the official residence of the Russian president."
-        ),
+        "system": "You're an AI assistant for text re-writing. Rewrite as a short bullet list.",
+        "user": "The Kremlin is a fortified complex in Moscow and the official residence of the Russian president.",
         "gold": "- The Kremlin is a fortified complex in Moscow.\n- It is the official residence of the Russian president.",
     },
     {
@@ -908,15 +915,14 @@ FIXED_SAMPLES = (
             "Rewrite this sentence to make it more professional for a business report.\n\n"
             "Our team worked very hard to complete the project on time, despite several setbacks."
         ),
+        "source": "Our team worked very hard to complete the project on time, despite several setbacks.",
         "gold": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
     },
     {
         "name": "rewrite_reformat_bullets",
         "kind": "chat",
-        "user": (
-            "Reformat the following as a numbered list:\n\n"
-            "Stonehenge is in Wiltshire. It was built between 3000 and 2000 BCE. Some stones weigh up to 25 tons."
-        ),
+        "system": "You're an AI assistant for text re-writing. Reformat the input as a numbered list.",
+        "user": "Stonehenge is in Wiltshire. It was built between 3000 and 2000 BCE. Some stones weigh up to 25 tons.",
         "gold": "1. Stonehenge is in Wiltshire.\n2. It was built between 3000 and 2000 BCE.\n3. Some stones weigh up to 25 tons.",
     },
     {
@@ -955,6 +961,51 @@ def rouge_l_f1(pred: str, gold: str) -> float:
     if precision + recall == 0:
         return 0.0
     return 2 * precision * recall / (precision + recall)
+
+
+def is_writing_refusal(text: str) -> bool:
+    """True if a rewrite/summarize completion refuses instead of editing the supplied text."""
+    if is_abstention(text):
+        return True
+    normalized = (text or "").lower()
+    needles = (
+        "don't have information",
+        "do not have information",
+        "doesn't have information",
+        "no information on",
+        "i don't know",
+        "cannot rewrite",
+        "can't rewrite",
+        "unable to rewrite",
+        "unable to summarize",
+        "does not contain the answer",
+    )
+    return any(needle in normalized for needle in needles)
+
+
+def is_copy_input(pred: str, source: str, gold: str) -> bool:
+    """True if the model copied the source instead of rewriting it."""
+    from teapottrainer.metrics import token_f1
+
+    source = (source or "").strip()
+    pred = (pred or "").strip()
+    if not source or not pred:
+        return False
+    if pred.lower() == source.lower():
+        return True
+    vs_src = token_f1(pred, source)
+    vs_gold = token_f1(pred, gold or "")
+    return vs_src >= 0.80 and vs_src > vs_gold + 0.05
+
+
+def writing_source_text(row: dict) -> str:
+    if str(row.get("input") or "").strip():
+        return str(row.get("input") or "").strip()
+    messages = row.get("messages") or []
+    for message in reversed(list(messages)):
+        if str(message.get("role") or "").lower() == "user":
+            return str(message.get("content") or "").strip()
+    return ""
 
 
 def collapse_reasons(now: dict[str, float], prev: dict[str, float] | None, history: list[dict[str, float]]) -> list[str]:
@@ -1315,23 +1366,63 @@ class CleanSftTrainer(TeapotTrainer):
                 break
         return pairs
 
+    def _writing_eval_items(self, src, cap: int, holdout_ratio: float) -> list[tuple[str, str, str]]:
+        rows = load_task_rows(src, cap, self.config.seed, source_key(src), holdout_ratio=holdout_ratio)
+        items = []
+        for row in rows:
+            rendered = row_pairs(src, row)
+            if not rendered:
+                continue
+            prompt, gold = rendered[-1]
+            items.append((prompt, gold, writing_source_text(row)))
+            if len(items) >= cap:
+                break
+        return items
+
     def _writing_metrics(self, model, tokenizer) -> dict[str, float]:
         print(" scorer has no ROUGE-L; reporting local LCS F1 on summarize/rewrite holdout")
         out: dict[str, float] = {}
         families = (
-            ("smoltalk/smol-summarize/train", SUMMARIZE_EVAL, 0.0),
-            ("smoltalk/smol-rewrite/train", REWRITE_EVAL, 0.0),
-            ("Explore_Instruct_Rewriting_32k/train", EXPLORE_EVAL, 0.0),
+            ("smoltalk/smol-summarize/train", SUMMARIZE_EVAL, 0.0, "summarize"),
+            ("smoltalk/smol-rewrite/train", REWRITE_EVAL, 0.0, "rewrite"),
+            ("Explore_Instruct_Rewriting_32k/train", EXPLORE_EVAL, 0.0, "explore"),
         )
-        for prefix, src, holdout in families:
-            pairs = self._pairs_for_eval(src, 48, holdout)
-            if not pairs:
+        for prefix, src, holdout, kind in families:
+            items = self._writing_eval_items(src, 48, holdout)
+            if not items:
                 continue
-            preds = _generate(model, tokenizer, [p for p, _ in pairs], 160, self.m_cfg.seq_len, self.device)
-            rouge = [rouge_l_f1(pred, gold) for pred, (_, gold) in zip(preds, pairs)]
+            preds = _generate(model, tokenizer, [p for p, _, _ in items], 160, self.m_cfg.seq_len, self.device)
+            rouge = [rouge_l_f1(pred, gold) for pred, (_, gold, _) in zip(preds, items)]
             words = [len(pred.split()) for pred in preds]
+            gold_words = [max(len(gold.split()), 1) for _, gold, _ in items]
+            refusals = [1.0 if is_writing_refusal(pred) else 0.0 for pred in preds]
             out[f"{prefix}/rouge_l"] = sum(rouge) / len(rouge)
             out[f"{prefix}/mean_pred_words"] = sum(words) / len(words)
+            out[f"{prefix}/mean_gold_words"] = sum(gold_words) / len(gold_words)
+            out[f"{prefix}/pred_gold_len_ratio"] = (sum(words) / len(words)) / (sum(gold_words) / len(gold_words))
+            out[f"{prefix}/writing_abstain"] = sum(refusals) / len(refusals)
+            copies = [
+                1.0 if is_copy_input(pred, source, gold) else 0.0
+                for pred, (_, gold, source) in zip(preds, items)
+            ]
+            out[f"{prefix}/copy_input"] = sum(copies) / len(copies)
+            refused_n = int(sum(refusals))
+            copy_n = int(sum(copies))
+            print(
+                f"   writing [{kind}] n={len(preds)} abstain={out[f'{prefix}/writing_abstain']:.3f} "
+                f"({refused_n}) copy_input={out[f'{prefix}/copy_input']:.3f} ({copy_n}) "
+                f"len_ratio={out[f'{prefix}/pred_gold_len_ratio']:.2f}"
+            )
+            shown = 0
+            for pred, (_, gold, source) in zip(preds, items):
+                if shown >= 3:
+                    break
+                if is_writing_refusal(pred) or is_copy_input(pred, source, gold):
+                    print(
+                        f"   writing-bad [{kind}] gold={gold[:80]!r} pred={pred[:80]!r} "
+                        f"source={source[:60]!r}"
+                    )
+                    shown += 1
         return out
 
     def _family_lengths(self, model, tokenizer) -> dict[str, float]:
@@ -1355,7 +1446,11 @@ class CleanSftTrainer(TeapotTrainer):
         prompts = []
         for spec in FIXED_SAMPLES:
             if spec.get("kind") == "chat":
-                prompts.append(render_prompt([{"role": "user", "content": spec["user"]}]))
+                messages = []
+                if spec.get("system"):
+                    messages.append({"role": "system", "content": spec["system"]})
+                messages.append({"role": "user", "content": spec["user"]})
+                prompts.append(render_prompt(messages))
             else:
                 user = f"Context:\n{spec['context']}\n\nQuestion: {spec['question']}"
                 prompts.append(
@@ -1431,6 +1526,13 @@ class CleanSftTrainer(TeapotTrainer):
                 "smoltalk/smol-summarize/train/rouge_l",
                 "smoltalk/smol-rewrite/train/rouge_l",
                 "Explore_Instruct_Rewriting_32k/train/rouge_l",
+                "smoltalk/smol-summarize/train/writing_abstain",
+                "smoltalk/smol-rewrite/train/writing_abstain",
+                "Explore_Instruct_Rewriting_32k/train/writing_abstain",
+                "smoltalk/smol-summarize/train/copy_input",
+                "smoltalk/smol-rewrite/train/copy_input",
+                "Explore_Instruct_Rewriting_32k/train/copy_input",
+                "smoltalk/smol-rewrite/train/pred_gold_len_ratio",
                 "synthqa/test/mean_pred_words",
                 "smoltalk/smol-summarize/train/mean_pred_words",
                 "smoltalk/smol-rewrite/train/mean_pred_words",
@@ -1527,6 +1629,68 @@ def report_all_fit() -> int:
     overflow = sum(item["overflow"] for item in stats)
     print(f" overflow_total={overflow} fit_skips={_FIT_SKIPS}")
     return overflow
+
+
+def score_writing_checkpoint(ckpt: str, cap: int = 48, device: str = "cpu") -> dict[str, float]:
+    """Sidecar writing-refusal / copy-input rates. Does not touch the live trainer."""
+    import torch
+    from transformers import AutoTokenizer
+    from teapottrainer.chat_formats import push_chat_format
+
+    push_chat_format("smollm")
+    tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+    set_tokenizer(tokenizer)
+    model = TeapotForCausalLM.from_pretrained(ckpt)
+    model.to(device)
+    model.eval()
+    cache_eval_holdouts()
+    out: dict[str, float] = {}
+    families = (
+        ("smoltalk/smol-summarize/train", SUMMARIZE_EVAL, "summarize"),
+        ("smoltalk/smol-rewrite/train", REWRITE_EVAL, "rewrite"),
+        ("Explore_Instruct_Rewriting_32k/train", EXPLORE_EVAL, "explore"),
+    )
+    for prefix, src, kind in families:
+        rows = load_task_rows(src, cap, 42, source_key(src), holdout_ratio=0.0)
+        items = []
+        for row in rows:
+            rendered = row_pairs(src, row)
+            if not rendered:
+                continue
+            prompt, gold = rendered[-1]
+            items.append((prompt, gold, writing_source_text(row)))
+            if len(items) >= cap:
+                break
+        if not items:
+            continue
+        preds = []
+        batch = 4
+        for start in range(0, len(items), batch):
+            chunk = items[start : start + batch]
+            preds.extend(_generate(model, tokenizer, [p for p, _, _ in chunk], 160, SEQ_LEN, device))
+        gold_words = [max(len(gold.split()), 1) for _, gold, _ in items]
+        pred_words = [len(pred.split()) for pred in preds]
+        refusals = [1.0 if is_writing_refusal(pred) else 0.0 for pred in preds]
+        copies = [1.0 if is_copy_input(pred, source, gold) else 0.0 for pred, (_, gold, source) in zip(preds, items)]
+        out[f"{prefix}/writing_abstain"] = sum(refusals) / len(refusals)
+        out[f"{prefix}/copy_input"] = sum(copies) / len(copies)
+        out[f"{prefix}/mean_pred_words"] = sum(pred_words) / len(pred_words)
+        out[f"{prefix}/mean_gold_words"] = sum(gold_words) / len(gold_words)
+        out[f"{prefix}/pred_gold_len_ratio"] = out[f"{prefix}/mean_pred_words"] / out[f"{prefix}/mean_gold_words"]
+        print(
+            f" writing [{kind}] n={len(preds)} abstain={out[f'{prefix}/writing_abstain']:.3f} "
+            f"copy_input={out[f'{prefix}/copy_input']:.3f} len_ratio={out[f'{prefix}/pred_gold_len_ratio']:.2f} "
+            f"pred_words={out[f'{prefix}/mean_pred_words']:.1f} gold_words={out[f'{prefix}/mean_gold_words']:.1f}"
+        )
+        shown = 0
+        for pred, (_, gold, source) in zip(preds, items):
+            if shown >= 3:
+                break
+            if is_writing_refusal(pred) or is_copy_input(pred, source, gold):
+                print(f"  bad [{kind}] gold={gold[:80]!r} pred={pred[:80]!r}")
+                shown += 1
+    print(" WRITING_HOLDOUT", json.dumps(out))
+    return out
 
 
 def main():
