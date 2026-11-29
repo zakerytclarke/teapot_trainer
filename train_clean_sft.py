@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
+import re
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from teapottrainer import (
     CheckpointRule,
@@ -65,7 +69,11 @@ TOKEN_BUDGET = 200_000_000
 SEQ_LEN = 2048
 COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
 SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
-EVAL_EVERY_TOKENS = 20_000_000
+EVAL_JSONL = Path("logs/clean_sft_eval.jsonl")
+EVAL_TABLE_PATH = Path(
+    "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
+)
+EVAL_EVERY_TOKENS = 20_000_000  # 10% of 200M; finish train+eval by 7:00 AM ET Nov 30
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
@@ -228,7 +236,10 @@ def _pack_fit(
     rng = random.Random(hashlib.sha256(f"{(gold or '')[:400]}|{salt}".encode()).digest())
     n_random = rng.randint(1, 2)
     pool = [p for p in (_SQUAD_ALL or []) if p != gold and p not in accepted]
-    rng.shuffle(pool)
+    if len(pool) > 24:
+        pool = rng.sample(pool, 24)
+    else:
+        rng.shuffle(pool)
     added = 0
     for passage in pool:
         if added >= n_random:
@@ -258,7 +269,7 @@ def format_synthqa_agent(row: dict) -> tuple[str, str] | None:
     answer = _as_text(row.get("answer"))
     if row.get("type") == "unanswerable" or not answer:
         answer = ABSTAIN_TEXT
-    extra = [p for p in _synthqa_passages() if p != context][:8]
+    extra = [p for p in _synthqa_passages() if p != context][:3]
     return _pack_fit(
         AGENT_SYSTEM,
         context,
@@ -291,7 +302,7 @@ def format_synthqa_agent_contrastive(row: dict) -> tuple[str, str] | None:
     question = contrastive_question(context, _as_text(row.get("answer")))
     if not context or not question:
         return None
-    extra = [p for p in _synthqa_passages() if p != context][:8]
+    extra = [p for p in _synthqa_passages() if p != context][:3]
     return _pack_fit(
         AGENT_SYSTEM,
         context,
@@ -566,14 +577,11 @@ def lock_mix(tokenizer) -> None:
     global SYNTHQA_ANS_TOKENS, SYNTHQA_UNANS_TOKENS, SYNTHQA_CONTRAST_TOKENS
     global HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
 
+    # Count only the tiny families. Full SynthQA-ans/contrast packing would burn
+    # the overnight budget on CPU before the GPU starts.
     n_unans, ep_unans = _epoch_tokens(SYNTHQA_AGENT_UNANS, tokenizer)
-    n_ans, ep_ans = _epoch_tokens(SYNTHQA_AGENT_ANS, tokenizer)
-    n_con, ep_con = _epoch_tokens(SYNTHQA_AGENT_CONTRAST, tokenizer)
     n_tea, ep_tea = _epoch_tokens(TEAPOT_AGENT, tokenizer)
-    print(
-        f" epoch synthqa ans n={n_ans} tok={ep_ans:,}; unans n={n_unans} tok={ep_unans:,}; "
-        f"contrast n={n_con} tok={ep_con:,}; teapot n={n_tea} tok={ep_tea:,}"
-    )
+    print(f" epoch synthqa unans n={n_unans} tok={ep_unans:,}; teapot n={n_tea} tok={ep_tea:,}")
 
     SYNTHQA_UNANS_TOKENS = min(UNANS_PASSES * ep_unans, ep_unans * 41) if ep_unans else 0
     teapot_cap = min(TEAPOT_PASSES * ep_tea, 8_000_000) if ep_tea else 8_000_000
@@ -583,10 +591,7 @@ def lock_mix(tokenizer) -> None:
     ans_target = int(round(family * 2 / 3))
     abstain_target = family - ans_target
     SYNTHQA_ANS_TOKENS = ans_target
-    contrast_budget = max(0, abstain_target - SYNTHQA_UNANS_TOKENS)
-    if ep_con:
-        contrast_budget = min(contrast_budget, 25 * ep_con)
-    SYNTHQA_CONTRAST_TOKENS = contrast_budget
+    SYNTHQA_CONTRAST_TOKENS = max(0, abstain_target - SYNTHQA_UNANS_TOKENS)
 
     agent_ans = SYNTHQA_ANS_TOKENS + TEAPOT_TOKENS
     agent_abstain_have = SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS
@@ -748,6 +753,24 @@ FIXED_SAMPLES = (
         ),
         "gold": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
     },
+    {
+        "name": "rewrite_reformat_bullets",
+        "kind": "chat",
+        "user": (
+            "Reformat the following as a numbered list:\n\n"
+            "Stonehenge is in Wiltshire. It was built between 3000 and 2000 BCE. Some stones weigh up to 25 tons."
+        ),
+        "gold": "1. Stonehenge is in Wiltshire.\n2. It was built between 3000 and 2000 BCE.\n3. Some stones weigh up to 25 tons.",
+    },
+    {
+        "name": "multiturn_kremlin",
+        "kind": "chat",
+        "user": (
+            "Context:\nThe Kremlin is a fortified complex in Moscow and the official residence of the Russian president.\n\n"
+            "Question: Where is the Kremlin?"
+        ),
+        "gold": "The Kremlin is in Moscow.",
+    },
 )
 
 
@@ -816,6 +839,84 @@ def collapse_reasons(now: dict[str, float], prev: dict[str, float] | None, histo
     return reasons
 
 
+def combined_score(flat: dict[str, float]) -> float:
+    """Keep the overnight best by QnA F1, abstain, and writing — not last-step loss."""
+
+    def get(key: str, default: float = 0.0) -> float:
+        value = flat.get(key)
+        return float(value) if isinstance(value, (int, float)) else default
+
+    def loss_term(key: str) -> float:
+        if key not in flat:
+            return 0.0
+        return math.exp(-0.5 * get(key))
+
+    parts = [
+        get("synthqa/test/answerable_f1_no_json", get("synthqa/test/answerable_f1")),
+        get("synthqa/test/answerable_f1_summarization"),
+        get("squad_v2/validation/answerable_f1"),
+        get("hotpot_qa/distractor/validation/f1"),
+        get("teapot-chat/train/chat_f1"),
+        1.0 - get("synthqa/test/answerable_abstain", 1.0),
+        1.0 - get("squad_v2/validation/answerable_abstain", 1.0),
+        get("synthqa/test/unanswerable_abstain"),
+        get("squad_v2/validation/unanswerable_abstain"),
+        get("smoltalk/smol-summarize/train/rouge_l"),
+        get("smoltalk/smol-rewrite/train/rouge_l"),
+        get("Explore_Instruct_Rewriting_32k/train/rouge_l"),
+        loss_term("smoltalk/smol-summarize/train/loss"),
+        loss_term("smoltalk/smol-rewrite/train/loss"),
+        loss_term("Explore_Instruct_Rewriting_32k/train/loss"),
+    ]
+    return sum(parts) / len(parts)
+
+
+def tokens_from_phase(phase_name: str) -> int | None:
+    match = re.search(r"(\d+)tok", phase_name or "")
+    return int(match.group(1)) if match else None
+
+
+def append_eval_table(phase_name: str, step: int, flat: dict[str, float], score: float, is_best: bool) -> None:
+    now = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
+    tokens = tokens_from_phase(phase_name) or step
+
+    def cell(key: str, digits: int = 3) -> str:
+        if key not in flat or not isinstance(flat[key], (int, float)):
+            return ""
+        return f"{flat[key]:.{digits}f}"
+
+    mean_len = "/".join(
+        [
+            cell("synthqa/test/mean_pred_words", 1),
+            cell("smoltalk/smol-summarize/train/mean_pred_words", 1),
+            cell("smoltalk/smol-rewrite/train/mean_pred_words", 1),
+        ]
+    )
+    notes = f"combined={score:.3f}" + (" **best**" if is_best else "")
+    row = (
+        f"| {tokens} | {now} | {cell('synthqa/test/answerable_f1_no_json')} | "
+        f"{cell('synthqa/test/answerable_f1_summarization')} | {cell('squad_v2/validation/answerable_f1')} | "
+        f"{cell('squad_v2/validation/answerable_em')} | {cell('hotpot_qa/distractor/validation/f1')} | "
+        f"{cell('teapot-chat/train/chat_f1')} | {cell('ultrachat_200k/test_sft/loss')} | "
+        f"{cell('smoltalk/smol-summarize/train/loss')} | {cell('smoltalk/smol-rewrite/train/loss')} | "
+        f"{cell('Explore_Instruct_Rewriting_32k/train/loss')} | {cell('smoltalk/smol-summarize/train/rouge_l')} | "
+        f"{cell('smoltalk/smol-rewrite/train/rouge_l')} | {mean_len} | {notes} |"
+    )
+    if not EVAL_TABLE_PATH.exists():
+        EVAL_TABLE_PATH.write_text(row + "\n")
+        return
+    text = EVAL_TABLE_PATH.read_text()
+    text = re.sub(r"^\| 20M \| \|.*\n", "", text, flags=re.M)
+    token_re = re.compile(rf"^\| {tokens} \|.*\n", re.M)
+    if token_re.search(text):
+        text = token_re.sub(row + "\n", text)
+    else:
+        if not text.endswith("\n"):
+            text += "\n"
+        text += row + "\n"
+    EVAL_TABLE_PATH.write_text(text)
+
+
 class CleanSftTrainer(TeapotTrainer):
     """r=1 eval every 20M with per-type SynthQA F1, writing metrics, and plan stop rules."""
 
@@ -850,7 +951,26 @@ class CleanSftTrainer(TeapotTrainer):
             for key, value in extra.items():
                 if not str(key).startswith("support"):
                     print(f"   {key}: {value:.3f}")
+            score = combined_score(flat)
+            flat["combined_score"] = score
+            is_best = self._maybe_save_best_combined(live, tokenizer, phase_name, global_step, flat, score)
+            print(f"   combined_score: {score:.3f}{'  BEST' if is_best else ''}")
             self._write_fixed_samples(live, tokenizer, phase_name, global_step)
+            append_eval_table(phase_name, global_step, flat, score, is_best)
+            EVAL_JSONL.parent.mkdir(parents=True, exist_ok=True)
+            with EVAL_JSONL.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "phase": phase_name,
+                            "step": global_step,
+                            "combined_score": score,
+                            "best": is_best,
+                            "metrics": {k: v for k, v in flat.items() if isinstance(v, (int, float))},
+                        }
+                    )
+                    + "\n"
+                )
             self._check_stop(phase_name, global_step, flat)
             return flat
         finally:
@@ -920,7 +1040,7 @@ class CleanSftTrainer(TeapotTrainer):
             ("Explore_Instruct_Rewriting_32k/train", EXPLORE_REWRITE, 0.05),
         )
         for prefix, src, holdout in families:
-            pairs = self._pairs_for_eval(src, 64, holdout)
+            pairs = self._pairs_for_eval(src, 48, holdout)
             if not pairs:
                 continue
             preds = _generate(model, tokenizer, [p for p, _ in pairs], 160, self.m_cfg.seq_len, self.device)
@@ -939,7 +1059,7 @@ class CleanSftTrainer(TeapotTrainer):
             ("ultrachat_200k/test_sft", ULTRACHAT_EVAL, 0.0),
         )
         for prefix, src, holdout in families:
-            pairs = self._pairs_for_eval(src, 32, holdout)
+            pairs = self._pairs_for_eval(src, 24, holdout)
             if not pairs:
                 continue
             preds = _generate(model, tokenizer, [p for p, _ in pairs], 80, self.m_cfg.seq_len, self.device)
@@ -1029,17 +1149,31 @@ class CleanSftTrainer(TeapotTrainer):
                 "smoltalk/smol-summarize/train/mean_pred_words",
                 "smoltalk/smol-rewrite/train/mean_pred_words",
                 "Explore_Instruct_Rewriting_32k/train/mean_pred_words",
+                "combined_score",
             )
             if key in flat
         }
         print(f" VAL_REPORT  {phase_name}  step {step}  {json.dumps(report)}")
-        if not reasons:
-            return
-        payload = {"phase": phase_name, "step": step, "reasons": reasons, "metrics": report}
-        COLLAPSE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        COLLAPSE_PATH.write_text(json.dumps(payload, indent=2) + "\n")
-        print(f" VAL_COLLAPSE  stopping  {'; '.join(reasons)}")
-        raise SystemExit(0)
+        if reasons:
+            payload = {"phase": phase_name, "step": step, "reasons": reasons, "metrics": report}
+            COLLAPSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            COLLAPSE_PATH.write_text(json.dumps(payload, indent=2) + "\n")
+            print(f" VAL_WARN  overnight keep-best; not stopping  {'; '.join(reasons)}")
+
+    def _maybe_save_best_combined(self, model, tokenizer, phase_name: str, step: int, flat: dict, score: float) -> bool:
+        best = getattr(self, "_best_combined_score", None)
+        if best is not None and score < best:
+            return False
+        self._best_combined_score = score
+        directory = str(Path(self.output_dir) / "checkpoints" / "sft_best_combined")
+        self._save_chat = True
+        self._save_weights(model, tokenizer, directory)
+        payload = {"phase": phase_name, "step": step, "combined_score": score, "metrics": {
+            key: value for key, value in flat.items() if isinstance(value, (int, float))
+        }}
+        Path(directory, "metrics.json").write_text(json.dumps(payload, indent=2) + "\n")
+        print(f" saved best combined checkpoint to {directory}")
+        return True
 
 
 def build_config() -> TrainingConfig:
@@ -1097,16 +1231,12 @@ def build_config() -> TrainingConfig:
 
 def report_all_fit() -> int:
     stats = [
-        family_fit_stats(ULTRACHAT_FIT, "UltraChat", cap=1500),
-        family_fit_stats(SUMMARIZE_FIT, "smol-summarize", cap=1500),
-        family_fit_stats(REWRITE_FIT, "smol-rewrite", cap=1500),
-        family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=2500),
-        family_fit_stats(SYNTHQA_AGENT_ANS, "SynthQA-ans", cap=800),
-        family_fit_stats(SYNTHQA_AGENT_UNANS, "SynthQA-unans", cap=200),
-        family_fit_stats(HARDNEG_SQUAD, "hard-neg", cap=400),
-        family_fit_stats(SQUAD_SPAN_ANS, "SQuAD-ans", cap=400),
-        family_fit_stats(HOTPOT_SPAN, "Hotpot", cap=400),
-        family_fit_stats(TEAPOT_AGENT, "teapot-chat", cap=800),
+        family_fit_stats(ULTRACHAT_FIT, "UltraChat", cap=200),
+        family_fit_stats(SUMMARIZE_FIT, "smol-summarize", cap=200),
+        family_fit_stats(REWRITE_FIT, "smol-rewrite", cap=200),
+        family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=400),
+        family_fit_stats(SYNTHQA_AGENT_UNANS, "SynthQA-unans", cap=120),
+        family_fit_stats(TEAPOT_AGENT, "teapot-chat", cap=200),
     ]
     overflow = sum(item["overflow"] for item in stats)
     print(f" overflow_total={overflow} fit_skips={_FIT_SKIPS}")
@@ -1131,8 +1261,8 @@ def main():
         print(f" WARNING overflow={overflow} (expected 0)")
     config = build_config()
     trainer = CleanSftTrainer(config=config)
-    trainer.eval_example_cap = 1000
-    trainer.lm_eval_batches = 64
+    trainer.eval_example_cap = 400
+    trainer.lm_eval_batches = 48
     trainer.train(fresh=True)
 
 

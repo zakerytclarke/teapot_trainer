@@ -103,6 +103,8 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "summarize_nsf" in sample_names
     assert "rewrite_formal" in sample_names
     assert "explore_rewrite_professional" in sample_names
+    assert "rewrite_reformat_bullets" in sample_names
+    assert "multiturn_kremlin" in sample_names
     assert CleanSftTrainer is not None
 
 
@@ -183,6 +185,24 @@ def test_collapse_reasons_false_refusal_and_f1_drop():
     low_unans["squad_v2/validation/answerable_f1"] = 0.50
     reasons = collapse_reasons(low_unans, now, [now])
     assert any("unans abstain" in row for row in reasons)
+
+
+def test_combined_score_prefers_low_false_refusal():
+    weak = {
+        "synthqa/test/answerable_f1_no_json": 0.3,
+        "squad_v2/validation/answerable_f1": 0.3,
+        "synthqa/test/answerable_abstain": 0.4,
+        "synthqa/test/unanswerable_abstain": 0.2,
+        "smoltalk/smol-summarize/train/loss": 2.0,
+        "smoltalk/smol-summarize/train/rouge_l": 0.1,
+    }
+    strong = dict(weak)
+    strong["synthqa/test/answerable_abstain"] = 0.02
+    strong["synthqa/test/unanswerable_abstain"] = 0.8
+    strong["squad_v2/validation/answerable_f1"] = 0.6
+    strong["smoltalk/smol-summarize/train/rouge_l"] = 0.4
+    strong["smoltalk/smol-summarize/train/loss"] = 0.8
+    assert clean.combined_score(strong) > clean.combined_score(weak)
 
 
 def test_rouge_l_local_not_in_scorer():
