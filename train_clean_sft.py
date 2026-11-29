@@ -1,0 +1,1140 @@
+"""Clean 63B SFT from pretrain_63000018944tok (base, not _sft).
+
+Do not edit train.py. r=1 only. Peak lr 3e-4 (trainer already warms 2% and
+cosines to 10%). Agent-style answers for SynthQA / teapot-chat / hard-negatives
+/ summarize / rewrite. SQuAD and Hotpot keep span gold under a span system
+prompt. No tools, no SynthQA json in train. Every example fits in 2048.
+Shortfall from caps goes to UltraChat. Embedder frozen.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from collections import defaultdict
+from pathlib import Path
+
+from teapottrainer import (
+    CheckpointRule,
+    DatasetSourceConfig,
+    DatasetSpec,
+    HOTPOT,
+    HOTPOT_VAL,
+    ModelConfig,
+    SQUAD_V2,
+    SMOLTALK_REWRITE,
+    SMOLTALK_SUMMARIZE,
+    SYNTHQA,
+    SYNTHQA_TEST,
+    TeapotForCausalLM,
+    TeapotTrainer,
+    TrainingConfig,
+    TrainingPhase,
+    build_rag_config,
+    fineweb_edu,
+    teapot_chat,
+    ultrachat,
+)
+from teapottrainer.datasets import (
+    ULTRACHAT,
+    _SPAN_WEIGHT,
+    _STOP_WEIGHT,
+    encode_pair,
+    holdout_membership,
+    open_dataset,
+    row_pairs,
+    supervised_end,
+)
+from teapottrainer.evals import _generate, load_task_rows, source_key
+from teapottrainer.formatting import (
+    ABSTAIN_TEXT,
+    _as_text,
+    _hotpot_context,
+    _rag_prompt,
+    contrastive_question,
+    format_teapot_chat,
+    render_message_pairs,
+    render_prompt,
+)
+from teapottrainer.metrics import best_span_scores, is_abstention
+from teapottrainer.trainer import _unwrap
+
+INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
+TOKEN_BUDGET = 200_000_000
+SEQ_LEN = 2048
+COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
+SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
+EVAL_EVERY_TOKENS = 20_000_000
+
+AGENT_SYSTEM = (
+    "You are a helpful assistant. Answer in a short full sentence using only "
+    "the context. If the context does not contain the answer, reply exactly: "
+    f"{ABSTAIN_TEXT}"
+)
+SPAN_SYSTEM = (
+    "Answer with the shortest span from the context. "
+    f"If the context does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
+)
+
+# Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
+UNANS_PASSES = 20
+TEAPOT_PASSES = 25  # 8M target would be ~29; cut to 25, slack to UltraChat.
+
+_SQUAD_BY_TITLE: dict[str, list[str]] | None = None
+_SQUAD_ALL: list[str] | None = None
+_SYNTHQA_PASSAGES: list[str] | None = None
+_TOKENIZER = None
+_FIT_SKIPS = 0
+
+
+def set_reasoning_effort_clean_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume 21e474 / dcbbef."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_clean_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_tokenizer(tokenizer) -> None:
+    global _TOKENIZER
+    _TOKENIZER = tokenizer
+
+
+def _tok():
+    global _TOKENIZER
+    if _TOKENIZER is None:
+        from transformers import AutoTokenizer
+        from teapottrainer.chat_formats import push_chat_format
+
+        push_chat_format("smollm")
+        _TOKENIZER = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    return _TOKENIZER
+
+
+def _raw_len(prompt: str, answer: str) -> int:
+    tokenizer = _tok()
+    end = supervised_end(tokenizer)
+    eos = (tokenizer.eos_token or "") if end is None else end
+    return len(tokenizer.encode((prompt or "") + (answer or "").strip() + eos, add_special_tokens=False))
+
+
+def _fits(prompt: str, answer: str) -> bool:
+    return bool(prompt.strip()) and bool((answer or "").strip()) and _raw_len(prompt, answer) <= SEQ_LEN
+
+
+def _index_squad() -> None:
+    global _SQUAD_BY_TITLE, _SQUAD_ALL
+    if _SQUAD_ALL is not None:
+        return
+    dataset = open_dataset(SQUAD_V2, streaming=False)
+    by_title: dict[str, list[str]] = defaultdict(list)
+    seen: set[str] = set()
+    all_passages: list[str] = []
+    for row in dataset:
+        text = str(row.get("context") or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        all_passages.append(text)
+        title = str(row.get("title") or "").strip() or "_none"
+        by_title[title].append(text)
+    _SQUAD_BY_TITLE = dict(by_title)
+    _SQUAD_ALL = all_passages
+
+
+def _synthqa_passages() -> list[str]:
+    global _SYNTHQA_PASSAGES
+    if _SYNTHQA_PASSAGES is None:
+        dataset = open_dataset(SYNTHQA, streaming=False)
+        seen: set[str] = set()
+        out: list[str] = []
+        for row in dataset:
+            text = _as_text(row.get("context"))
+            if text and text not in seen:
+                seen.add(text)
+                out.append(text)
+        _SYNTHQA_PASSAGES = out
+    return _SYNTHQA_PASSAGES
+
+
+def _hotpot_parts(row: dict) -> tuple[list[str], list[str]]:
+    context = row.get("context") or {}
+    titles = list(context.get("title") or [])
+    sentences = list(context.get("sentences") or [])
+    support = {
+        title
+        for title in (row.get("supporting_facts") or {}).get("title") or []
+        if isinstance(title, str)
+    }
+    distractors: list[str] = []
+    supporting: list[str] = []
+    for title, sents in zip(titles, sentences):
+        body = " ".join(sentence for sentence in sents if isinstance(sentence, str))
+        block = f"{title}\n{body}".strip()
+        if not block:
+            continue
+        if title in support:
+            supporting.append(block)
+        else:
+            distractors.append(block)
+    return supporting, distractors
+
+
+def _pack_fit(
+    system: str,
+    gold: str,
+    question: str,
+    answer: str,
+    salt: str,
+    title: str | None = None,
+    extra_hard: list[str] | None = None,
+    include_gold: bool = True,
+) -> tuple[str, str] | None:
+    """Pack distractors into leftover 2048 budget. Never drop gold or the answer."""
+    global _FIT_SKIPS
+
+    def prompt_for(ctx: str) -> str:
+        return _rag_prompt(ctx, question, system)
+
+    if include_gold:
+        if not gold or not _fits(prompt_for(gold), answer):
+            _FIT_SKIPS += 1
+            return None
+    _index_squad()
+    hard: list[str] = []
+    for passage in extra_hard or []:
+        if passage and passage != gold and passage not in hard:
+            hard.append(passage)
+    if title and _SQUAD_BY_TITLE:
+        for passage in _SQUAD_BY_TITLE.get(title, []):
+            if passage != gold and passage not in hard:
+                hard.append(passage)
+    accepted: list[str] = []
+    tail = [gold] if include_gold and gold else []
+    for passage in hard:
+        trial = "\n\n".join(accepted + [passage] + tail)
+        if _fits(prompt_for(trial), answer):
+            accepted.append(passage)
+    rng = random.Random(hashlib.sha256(f"{(gold or '')[:400]}|{salt}".encode()).digest())
+    n_random = rng.randint(1, 2)
+    pool = [p for p in (_SQUAD_ALL or []) if p != gold and p not in accepted]
+    rng.shuffle(pool)
+    added = 0
+    for passage in pool:
+        if added >= n_random:
+            break
+        trial = "\n\n".join(accepted + [passage] + tail)
+        if _fits(prompt_for(trial), answer):
+            accepted.append(passage)
+            added += 1
+    ctx = "\n\n".join(accepted + tail)
+    if not ctx.strip():
+        _FIT_SKIPS += 1
+        return None
+    prompt = prompt_for(ctx)
+    if not _fits(prompt, answer):
+        _FIT_SKIPS += 1
+        return None
+    return prompt, answer
+
+
+def format_synthqa_agent(row: dict) -> tuple[str, str] | None:
+    if row.get("type") == "json":
+        return None
+    context = _as_text(row.get("context"))
+    question = _as_text(row.get("question"))
+    if not context or not question:
+        return None
+    answer = _as_text(row.get("answer"))
+    if row.get("type") == "unanswerable" or not answer:
+        answer = ABSTAIN_TEXT
+    extra = [p for p in _synthqa_passages() if p != context][:8]
+    return _pack_fit(
+        AGENT_SYSTEM,
+        context,
+        question,
+        answer,
+        salt=question,
+        extra_hard=extra,
+        include_gold=True,
+    )
+
+
+def format_synthqa_agent_answerable(row: dict) -> tuple[str, str] | None:
+    if row.get("type") in {"unanswerable", "json"} or not _as_text(row.get("answer")):
+        return None
+    return format_synthqa_agent(row)
+
+
+def format_synthqa_agent_unanswerable(row: dict) -> tuple[str, str] | None:
+    if row.get("type") == "json":
+        return None
+    if row.get("type") != "unanswerable" and _as_text(row.get("answer")):
+        return None
+    return format_synthqa_agent(row)
+
+
+def format_synthqa_agent_contrastive(row: dict) -> tuple[str, str] | None:
+    if row.get("type") in {"unanswerable", "json"} or not _as_text(row.get("answer")):
+        return None
+    context = _as_text(row.get("context"))
+    question = contrastive_question(context, _as_text(row.get("answer")))
+    if not context or not question:
+        return None
+    extra = [p for p in _synthqa_passages() if p != context][:8]
+    return _pack_fit(
+        AGENT_SYSTEM,
+        context,
+        question,
+        ABSTAIN_TEXT,
+        salt=f"contrast|{question}",
+        extra_hard=extra,
+        include_gold=True,
+    )
+
+
+def format_synthqa_eval(row: dict) -> tuple[str, str] | None:
+    """Eval keeps json so per-type F1 can be reported. No distractors."""
+    context = _as_text(row.get("context"))
+    question = _as_text(row.get("question"))
+    if not context or not question:
+        return None
+    answer = _as_text(row.get("answer"))
+    if row.get("type") == "unanswerable" or not answer:
+        answer = ABSTAIN_TEXT
+    prompt = _rag_prompt(context, question, AGENT_SYSTEM)
+    if not _fits(prompt, answer):
+        return None
+    return prompt, answer
+
+
+def format_squad_span(row: dict) -> tuple[str, str] | None:
+    texts = (row.get("answers") or {}).get("text") or []
+    answer = next((str(t).strip() for t in texts if str(t).strip()), "") or ABSTAIN_TEXT
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not context or not question:
+        return None
+    return _pack_fit(
+        SPAN_SYSTEM,
+        context,
+        question,
+        answer,
+        salt=question,
+        title=str(row.get("title") or "").strip() or None,
+        include_gold=True,
+    )
+
+
+def format_squad_span_answerable(row: dict) -> tuple[str, str] | None:
+    texts = (row.get("answers") or {}).get("text") or []
+    if not any(str(t).strip() for t in texts):
+        return None
+    return format_squad_span(row)
+
+
+def format_squad_span_unanswerable(row: dict) -> tuple[str, str] | None:
+    texts = (row.get("answers") or {}).get("text") or []
+    if any(str(t).strip() for t in texts):
+        return None
+    return format_squad_span(row)
+
+
+def format_squad_span_eval(row: dict) -> tuple[str, str] | None:
+    texts = (row.get("answers") or {}).get("text") or []
+    answer = next((str(t).strip() for t in texts if str(t).strip()), "") or ABSTAIN_TEXT
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not context or not question:
+        return None
+    prompt = _rag_prompt(context, question, SPAN_SYSTEM)
+    if not _fits(prompt, answer):
+        return None
+    return prompt, answer
+
+
+def format_hotpot_span(row: dict) -> tuple[str, str] | None:
+    supporting, distractors = _hotpot_parts(row)
+    gold = "\n\n".join(supporting).strip()
+    question = str(row.get("question") or "").strip()
+    answer = str(row.get("answer") or "").strip()
+    if not gold or not question or not answer:
+        return None
+    return _pack_fit(
+        SPAN_SYSTEM,
+        gold,
+        question,
+        answer,
+        salt=question,
+        extra_hard=distractors,
+        include_gold=True,
+    )
+
+
+def format_hotpot_span_eval(row: dict) -> tuple[str, str] | None:
+    rendered = _hotpot_context(row)
+    question = str(row.get("question") or "").strip()
+    answer = str(row.get("answer") or "").strip()
+    if not rendered or not question or not answer:
+        return None
+    prompt = _rag_prompt(rendered, question, SPAN_SYSTEM)
+    if not _fits(prompt, answer):
+        return None
+    return prompt, answer
+
+
+def format_hardneg_squad(row: dict) -> tuple[str, str] | None:
+    texts = (row.get("answers") or {}).get("text") or []
+    if not any(str(t).strip() for t in texts):
+        return None
+    gold = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not gold or not question:
+        return None
+    return _pack_fit(
+        AGENT_SYSTEM,
+        gold,
+        question,
+        ABSTAIN_TEXT,
+        salt=f"hardneg|{question}",
+        title=str(row.get("title") or "").strip() or None,
+        include_gold=False,
+    )
+
+
+def format_ultrachat_fit(row: dict) -> list[tuple[str, str]] | None:
+    """Drop oldest turns until the last assistant turn fits in 2048."""
+    global _FIT_SKIPS
+    cleaned = []
+    for message in row.get("messages") or []:
+        role = str(message.get("role") or "").lower()
+        content = message.get("content")
+        if role in {"system", "user", "assistant"} and isinstance(content, str) and content.strip():
+            cleaned.append({"role": role, "content": content.strip()})
+    while cleaned:
+        pairs = render_message_pairs(cleaned)
+        if not pairs:
+            _FIT_SKIPS += 1
+            return None
+        prompt, answer = pairs[-1]
+        if _fits(prompt, answer):
+            kept = [(p, a) for p, a in pairs if _fits(p, a)]
+            if not kept:
+                _FIT_SKIPS += 1
+                return None
+            return kept
+        if len(cleaned) <= 2:
+            _FIT_SKIPS += 1
+            return None
+        if cleaned[0]["role"] == "system" and len(cleaned) > 3:
+            cleaned = [cleaned[0], *cleaned[2:]]
+        else:
+            cleaned = cleaned[1:]
+    _FIT_SKIPS += 1
+    return None
+
+
+def format_teapot_fit(row: dict) -> tuple[str, str] | None:
+    pair = format_teapot_chat(row)
+    if pair is None:
+        return None
+    prompt, answer = pair
+    if not _fits(prompt, answer):
+        global _FIT_SKIPS
+        _FIT_SKIPS += 1
+        return None
+    return pair
+
+
+def format_explore_rewrite(row: dict) -> list[tuple[str, str]] | None:
+    instruction = str(row.get("instruction") or "").strip()
+    source = str(row.get("input") or "").strip()
+    answer = str(row.get("output") or "").strip()
+    if not instruction or not answer:
+        return None
+    user = f"{instruction}\n\n{source}" if source else instruction
+    return format_ultrachat_fit(
+        {
+            "messages": [
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": answer},
+            ]
+        }
+    )
+
+
+SYNTHQA_AGENT_ANS = SYNTHQA.formatted(format_synthqa_agent_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_AGENT_UNANS = SYNTHQA.formatted(format_synthqa_agent_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_AGENT_CONTRAST = SYNTHQA.formatted(format_synthqa_agent_contrastive, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_EVAL = SYNTHQA_TEST.formatted(format_synthqa_eval, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_SPAN_ANS = SQUAD_V2.formatted(format_squad_span_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_SPAN_UNANS = SQUAD_V2.formatted(format_squad_span_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_SPAN_EVAL = SQUAD_V2.model_copy(update={"split": "validation"}).formatted(
+    format_squad_span_eval, token_loss_weight_fn=_SPAN_WEIGHT
+)
+HOTPOT_SPAN = HOTPOT.formatted(format_hotpot_span, token_loss_weight_fn=_SPAN_WEIGHT)
+HOTPOT_SPAN_EVAL = HOTPOT_VAL.formatted(format_hotpot_span_eval, token_loss_weight_fn=_SPAN_WEIGHT)
+HARDNEG_SQUAD = SQUAD_V2.formatted(format_hardneg_squad, token_loss_weight_fn=_SPAN_WEIGHT)
+TEAPOT_AGENT = teapot_chat.train.formatted(format_teapot_fit, token_loss_weight_fn=_STOP_WEIGHT)
+ULTRACHAT_FIT = ULTRACHAT.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
+ULTRACHAT_EVAL = ultrachat.test.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
+SUMMARIZE_FIT = SMOLTALK_SUMMARIZE.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
+REWRITE_FIT = SMOLTALK_REWRITE.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
+EXPLORE_REWRITE = DatasetSourceConfig(
+    name="Wanfq/Explore_Instruct_Rewriting_32k",
+    split="train",
+    is_sft=True,
+).formatted(format_explore_rewrite, token_loss_weight_fn=_STOP_WEIGHT, metric="sft_loss")
+
+# Locked after count. Defaults match the approved table (decision 6 + Explore split).
+SYNTHQA_ANS_TOKENS = 13_333_333
+SYNTHQA_UNANS_TOKENS = 1_610_780
+SYNTHQA_CONTRAST_TOKENS = 5_055_887
+HARDNEG_TOKENS = 16_000_000
+SQUAD_ANS_TOKENS = 17_333_333
+SQUAD_UNANS_TOKENS = 8_666_667
+HOTPOT_TOKENS = 14_000_000
+TEAPOT_TOKENS = 8_000_000
+FINEWEB_TOKENS = 12_000_000
+SUMMARIZE_TOKENS = 8_000_000
+REWRITE_TOKENS = 4_000_000
+EXPLORE_TOKENS = 4_000_000
+ULTRACHAT_TOKENS = 88_000_000
+
+
+def _epoch_tokens(src, tokenizer, seq_len: int = 2048, holdout: float = 0.05, seed: int = 42) -> tuple[int, int]:
+    dataset = open_dataset(src, streaming=False)
+    total = 0
+    n = 0
+    for row in dataset:
+        pairs = row_pairs(src, row)
+        if not pairs:
+            continue
+        prompt, answer = pairs[-1]
+        marker = prompt + "\n" + answer
+        split = src.split or ""
+        if split == "train" or split.startswith("train"):
+            if holdout_membership(marker, holdout, seed):
+                continue
+        item = encode_pair(tokenizer, prompt, answer, seq_len)
+        if item is None:
+            continue
+        total += len(item["input_ids"])
+        n += 1
+    return n, total
+
+
+def family_fit_stats(src, name: str, cap: int = 2500) -> dict:
+    """Measure raw token length before encode_pair left-truncation."""
+    lengths: list[int] = []
+    overflow = 0
+    n_rows = 0
+    for row in open_dataset(src, streaming=True):
+        pairs = row_pairs(src, row)
+        if not pairs:
+            continue
+        n_rows += 1
+        for prompt, answer in pairs:
+            length = _raw_len(prompt, answer)
+            lengths.append(length)
+            if length > SEQ_LEN:
+                overflow += 1
+        if n_rows >= cap:
+            break
+    if not lengths:
+        print(f" fit {name}: n=0 overflow=0")
+        return {"name": name, "n": 0, "overflow": 0, "mean": 0.0, "p95": 0}
+    lengths.sort()
+    mean = sum(lengths) / len(lengths)
+    p95 = lengths[int(0.95 * (len(lengths) - 1))]
+    print(f" fit {name}: pairs={len(lengths)} overflow={overflow} mean={mean:.1f} p95={p95}")
+    return {"name": name, "n": len(lengths), "overflow": overflow, "mean": mean, "p95": p95}
+
+
+def lock_mix(tokenizer) -> None:
+    """Cap small families so they cannot retire. Slack to UltraChat."""
+    global SYNTHQA_ANS_TOKENS, SYNTHQA_UNANS_TOKENS, SYNTHQA_CONTRAST_TOKENS
+    global HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
+
+    n_unans, ep_unans = _epoch_tokens(SYNTHQA_AGENT_UNANS, tokenizer)
+    n_ans, ep_ans = _epoch_tokens(SYNTHQA_AGENT_ANS, tokenizer)
+    n_con, ep_con = _epoch_tokens(SYNTHQA_AGENT_CONTRAST, tokenizer)
+    n_tea, ep_tea = _epoch_tokens(TEAPOT_AGENT, tokenizer)
+    print(
+        f" epoch synthqa ans n={n_ans} tok={ep_ans:,}; unans n={n_unans} tok={ep_unans:,}; "
+        f"contrast n={n_con} tok={ep_con:,}; teapot n={n_tea} tok={ep_tea:,}"
+    )
+
+    SYNTHQA_UNANS_TOKENS = min(UNANS_PASSES * ep_unans, ep_unans * 41) if ep_unans else 0
+    teapot_cap = min(TEAPOT_PASSES * ep_tea, 8_000_000) if ep_tea else 8_000_000
+    TEAPOT_TOKENS = teapot_cap
+
+    family = 20_000_000
+    ans_target = int(round(family * 2 / 3))
+    abstain_target = family - ans_target
+    SYNTHQA_ANS_TOKENS = ans_target
+    contrast_budget = max(0, abstain_target - SYNTHQA_UNANS_TOKENS)
+    if ep_con:
+        contrast_budget = min(contrast_budget, 25 * ep_con)
+    SYNTHQA_CONTRAST_TOKENS = contrast_budget
+
+    agent_ans = SYNTHQA_ANS_TOKENS + TEAPOT_TOKENS
+    agent_abstain_have = SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS
+    desired_hardneg = int(agent_ans / 2 - agent_abstain_have)
+    HARDNEG_TOKENS = max(0, min(16_000_000, desired_hardneg))
+
+    used = (
+        SYNTHQA_ANS_TOKENS
+        + SYNTHQA_UNANS_TOKENS
+        + SYNTHQA_CONTRAST_TOKENS
+        + HARDNEG_TOKENS
+        + SQUAD_ANS_TOKENS
+        + SQUAD_UNANS_TOKENS
+        + HOTPOT_TOKENS
+        + TEAPOT_TOKENS
+        + FINEWEB_TOKENS
+        + SUMMARIZE_TOKENS
+        + REWRITE_TOKENS
+        + EXPLORE_TOKENS
+    )
+    ULTRACHAT_TOKENS = TOKEN_BUDGET - used
+    print_mix()
+
+
+def print_mix() -> None:
+    families = [
+        ("UltraChat", ULTRACHAT_TOKENS),
+        ("smol-summarize", SUMMARIZE_TOKENS),
+        ("smol-rewrite", REWRITE_TOKENS),
+        ("Explore-Instruct rewrite", EXPLORE_TOKENS),
+        ("SynthQA", SYNTHQA_ANS_TOKENS + SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS),
+        ("hard-neg", HARDNEG_TOKENS),
+        ("SQuAD", SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS),
+        ("Hotpot", HOTPOT_TOKENS),
+        ("teapot-chat", TEAPOT_TOKENS),
+        ("FineWeb-Edu", FINEWEB_TOKENS),
+    ]
+    print(" locked mix:")
+    for name, tokens in families:
+        pct = 100.0 * tokens / TOKEN_BUDGET
+        print(f"  {name}: {tokens:,} ({pct:.1f}%)")
+    print(
+        f"  synthqa parts ans={SYNTHQA_ANS_TOKENS:,} unans={SYNTHQA_UNANS_TOKENS:,} "
+        f"contrast={SYNTHQA_CONTRAST_TOKENS:,}; squad ans={SQUAD_ANS_TOKENS:,} unans={SQUAD_UNANS_TOKENS:,}"
+    )
+
+
+def _mix_datasets() -> list[DatasetSpec]:
+    return [
+        DatasetSpec(source=ULTRACHAT_FIT, target_tokens=ULTRACHAT_TOKENS, weight=ULTRACHAT_TOKENS / 1_000_000),
+        DatasetSpec(source=SUMMARIZE_FIT, target_tokens=SUMMARIZE_TOKENS, weight=SUMMARIZE_TOKENS / 1_000_000),
+        DatasetSpec(source=REWRITE_FIT, target_tokens=REWRITE_TOKENS, weight=REWRITE_TOKENS / 1_000_000),
+        DatasetSpec(source=EXPLORE_REWRITE, target_tokens=EXPLORE_TOKENS, weight=EXPLORE_TOKENS / 1_000_000),
+        DatasetSpec(source=SYNTHQA_AGENT_ANS, target_tokens=SYNTHQA_ANS_TOKENS, weight=max(SYNTHQA_ANS_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SYNTHQA_AGENT_UNANS, target_tokens=SYNTHQA_UNANS_TOKENS, weight=max(SYNTHQA_UNANS_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SYNTHQA_AGENT_CONTRAST, target_tokens=SYNTHQA_CONTRAST_TOKENS, weight=max(SYNTHQA_CONTRAST_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=HARDNEG_SQUAD, target_tokens=HARDNEG_TOKENS, weight=max(HARDNEG_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SQUAD_SPAN_ANS, target_tokens=SQUAD_ANS_TOKENS, weight=SQUAD_ANS_TOKENS / 1_000_000),
+        DatasetSpec(source=SQUAD_SPAN_UNANS, target_tokens=SQUAD_UNANS_TOKENS, weight=SQUAD_UNANS_TOKENS / 1_000_000),
+        DatasetSpec(source=HOTPOT_SPAN, target_tokens=HOTPOT_TOKENS, weight=HOTPOT_TOKENS / 1_000_000),
+        DatasetSpec(source=TEAPOT_AGENT, target_tokens=TEAPOT_TOKENS, weight=max(TEAPOT_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=fineweb_edu.train, target_tokens=FINEWEB_TOKENS, weight=FINEWEB_TOKENS / 1_000_000),
+    ]
+
+
+FIXED_SAMPLES = (
+    {
+        "name": "synthqa_stonehenge",
+        "kind": "rag",
+        "system": AGENT_SYSTEM,
+        "context": (
+            "Stonehenge is a prehistoric monument located in Wiltshire, England. "
+            "Believed to have been constructed between 3000 and 2000 BCE, Stonehenge "
+            "consists of a ring of standing stones, some weighing up to 25 tons."
+        ),
+        "question": "When was Stone henge buitl",
+        "gold": "Stonehenge was built between 3000 and 2000 BCE.",
+    },
+    {
+        "name": "synthqa_kremlin",
+        "kind": "rag",
+        "system": AGENT_SYSTEM,
+        "context": (
+            "The Kremlin is a fortified complex located in the heart of Moscow, Russia. "
+            "It serves as the official residence of the Russian president and includes "
+            "several palaces, cathedrals, and government buildings."
+        ),
+        "question": "Tell me about the Kremlin",
+        "gold": "The Kremlin is a fortified complex in Moscow that is the Russian president's residence.",
+    },
+    {
+        "name": "synthqa_unans_irishman",
+        "kind": "rag",
+        "system": AGENT_SYSTEM,
+        "context": (
+            "Stonehenge is a prehistoric monument located in Wiltshire, England. "
+            "Believed to have been constructed between 3000 and 2000 BCE."
+        ),
+        "question": "Did an irishman discover stone henge",
+        "gold": ABSTAIN_TEXT,
+    },
+    {
+        "name": "squad_nsf_span",
+        "kind": "rag",
+        "system": SPAN_SYSTEM,
+        "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
+        "question": "NSF helped the network enhance what?",
+        "gold": "speed",
+    },
+    {
+        "name": "squad_unans_emperor",
+        "kind": "rag",
+        "system": SPAN_SYSTEM,
+        "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
+        "question": "Who was the first emperor of China?",
+        "gold": ABSTAIN_TEXT,
+    },
+    {
+        "name": "summarize_nsf",
+        "kind": "chat",
+        "user": (
+            "Summarize the following in one sentence:\n\n"
+            "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed. "
+            "Universities used the backbone for research traffic."
+        ),
+        "gold": "NSFNET was upgraded in 1988 to enhance speed for university research traffic.",
+    },
+    {
+        "name": "summarize_stonehenge",
+        "kind": "chat",
+        "user": (
+            "Summarize the following in one sentence:\n\n"
+            "Stonehenge is a prehistoric monument in Wiltshire, England. It was built between "
+            "3000 and 2000 BCE and consists of a ring of standing stones, some weighing up to 25 tons."
+        ),
+        "gold": "Stonehenge is a prehistoric stone circle in Wiltshire built between 3000 and 2000 BCE.",
+    },
+    {
+        "name": "rewrite_formal",
+        "kind": "chat",
+        "user": "Rewrite the following to be more formal:\n\nhey can u tell me when stonehenge was built thanks",
+        "gold": "Could you tell me when Stonehenge was built?",
+    },
+    {
+        "name": "rewrite_bullets",
+        "kind": "chat",
+        "user": (
+            "Rewrite as a short bullet list:\n\n"
+            "The Kremlin is a fortified complex in Moscow and the official residence of the Russian president."
+        ),
+        "gold": "- The Kremlin is a fortified complex in Moscow.\n- It is the official residence of the Russian president.",
+    },
+    {
+        "name": "explore_rewrite_professional",
+        "kind": "chat",
+        "user": (
+            "Rewrite this sentence to make it more professional for a business report.\n\n"
+            "Our team worked very hard to complete the project on time, despite several setbacks."
+        ),
+        "gold": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
+    },
+)
+
+
+def _lcs_len(left: list[str], right: list[str]) -> int:
+    if not left or not right:
+        return 0
+    prev = [0] * (len(right) + 1)
+    for token in left:
+        cur = [0]
+        for index, other in enumerate(right):
+            cur.append(prev[index] + 1 if token == other else max(cur[-1], prev[index + 1]))
+        prev = cur
+    return prev[-1]
+
+
+def rouge_l_f1(pred: str, gold: str) -> float:
+    """Local LCS ROUGE-L F1. The teapot scorer has no ROUGE-L metric."""
+    pred_tokens = (pred or "").lower().split()
+    gold_tokens = (gold or "").lower().split()
+    if not pred_tokens or not gold_tokens:
+        return 0.0
+    lcs = _lcs_len(pred_tokens, gold_tokens)
+    precision = lcs / len(pred_tokens)
+    recall = lcs / len(gold_tokens)
+    if precision + recall == 0:
+        return 0.0
+    return 2 * precision * recall / (precision + recall)
+
+
+def collapse_reasons(now: dict[str, float], prev: dict[str, float] | None, history: list[dict[str, float]]) -> list[str]:
+    reasons = []
+    ans_keys = (
+        "synthqa/test/answerable_abstain",
+        "squad_v2/validation/answerable_abstain",
+    )
+    unans_keys = (
+        "synthqa/test/unanswerable_abstain",
+        "squad_v2/validation/unanswerable_abstain",
+    )
+    for key in ans_keys:
+        if key in now and now[key] > 0.15:
+            reasons.append(f"false refusal {key} {now[key]:.4f} > 0.15")
+    for key in unans_keys:
+        if key in now and now[key] < 0.50:
+            reasons.append(f"unans abstain {key} {now[key]:.4f} < 0.50")
+    if prev and "squad_v2/validation/answerable_f1" in now and "squad_v2/validation/answerable_f1" in prev:
+        if now["squad_v2/validation/answerable_f1"] < prev["squad_v2/validation/answerable_f1"]:
+            reasons.append(
+                "squad F1 "
+                f"{prev['squad_v2/validation/answerable_f1']:.4f} -> {now['squad_v2/validation/answerable_f1']:.4f}"
+            )
+    loss_keys = (
+        "ultrachat_200k/test_sft/loss",
+        "synthqa/test/loss",
+        "squad_v2/validation/loss",
+        "teapot-chat/train/loss",
+        "smoltalk/smol-summarize/train/loss",
+        "smoltalk/smol-rewrite/train/loss",
+        "Explore_Instruct_Rewriting_32k/train/loss",
+    )
+    if len(history) >= 2:
+        a, b = history[-2], history[-1]
+        for key in loss_keys:
+            if key in a and key in b and key in now and b[key] > a[key] and now[key] > b[key]:
+                reasons.append(f"{key} rose two checkpoints {a[key]:.4f} -> {b[key]:.4f} -> {now[key]:.4f}")
+    return reasons
+
+
+class CleanSftTrainer(TeapotTrainer):
+    """r=1 eval every 20M with per-type SynthQA F1, writing metrics, and plan stop rules."""
+
+    def _pack_supervised_batch(self, model, batch, tokenizer):
+        return batch, []
+
+    def run_evaluation_suite(
+        self,
+        model,
+        tokenizer,
+        phase_name: str,
+        global_step: int,
+        update_best: bool = True,
+        metric_group: str = "eval",
+    ):
+        live = _unwrap(model)
+        previous = int(getattr(live.config, "reasoning_effort", 1) or 1)
+        try:
+            live.config.reasoning_effort = 1
+            flat = super().run_evaluation_suite(
+                model,
+                tokenizer,
+                f"{phase_name}_r1",
+                global_step,
+                update_best=update_best,
+                metric_group=metric_group,
+            ) or {}
+            extra = self._synthqa_type_metrics(live, tokenizer)
+            extra.update(self._writing_metrics(live, tokenizer))
+            extra.update(self._family_lengths(live, tokenizer))
+            flat.update(extra)
+            for key, value in extra.items():
+                if not str(key).startswith("support"):
+                    print(f"   {key}: {value:.3f}")
+            self._write_fixed_samples(live, tokenizer, phase_name, global_step)
+            self._check_stop(phase_name, global_step, flat)
+            return flat
+        finally:
+            live.config.reasoning_effort = previous
+
+    def _synthqa_type_metrics(self, model, tokenizer) -> dict[str, float]:
+        src = SYNTHQA_EVAL
+        rows = load_task_rows(src, self.eval_example_cap, self.config.seed, "synthqa", holdout_ratio=0.0)
+        prepared = []
+        for row in rows:
+            pairs = row_pairs(src, row)
+            if not pairs:
+                continue
+            prepared.append((row, pairs[-1][0], pairs[-1][1]))
+        if not prepared:
+            return {}
+        prompts = [p for _, p, _ in prepared]
+        preds = _generate(model, tokenizer, prompts, 160, self.m_cfg.seq_len, self.device)
+        by_type: dict[str, list[float]] = defaultdict(list)
+        by_type_len: dict[str, list[int]] = defaultdict(list)
+        lengths = []
+        headline = []
+        for (row, _prompt, answer), pred in zip(prepared, preds):
+            kind = str(row.get("type") or "qa")
+            n_words = len(pred.split())
+            lengths.append(n_words)
+            by_type_len[kind].append(n_words)
+            unanswerable = kind == "unanswerable" or is_abstention(answer)
+            if unanswerable:
+                continue
+            _em, f1, _c = best_span_scores(pred, [answer])
+            by_type[kind].append(f1)
+            if kind != "json":
+                headline.append(f1)
+        out: dict[str, float] = {}
+        for kind in ("boolean", "extraction", "qa", "summarization", "json"):
+            scores = by_type.get(kind) or []
+            if scores:
+                out[f"synthqa/test/answerable_f1_{kind}"] = sum(scores) / len(scores)
+                out[f"synthqa/test/support_{kind}"] = float(len(scores))
+            kind_len = by_type_len.get(kind) or []
+            if kind_len:
+                out[f"synthqa/test/mean_pred_words_{kind}"] = sum(kind_len) / len(kind_len)
+        if headline:
+            out["synthqa/test/answerable_f1_no_json"] = sum(headline) / len(headline)
+        if lengths:
+            out["synthqa/test/mean_pred_words"] = sum(lengths) / len(lengths)
+        return out
+
+    def _pairs_for_eval(self, src, cap: int, holdout_ratio: float) -> list[tuple[str, str]]:
+        rows = load_task_rows(src, cap, self.config.seed, source_key(src), holdout_ratio=holdout_ratio)
+        pairs = []
+        for row in rows:
+            rendered = row_pairs(src, row)
+            if rendered:
+                pairs.append(rendered[-1])
+            if len(pairs) >= cap:
+                break
+        return pairs
+
+    def _writing_metrics(self, model, tokenizer) -> dict[str, float]:
+        print(" scorer has no ROUGE-L; reporting local LCS F1 on summarize/rewrite holdout")
+        out: dict[str, float] = {}
+        families = (
+            ("smoltalk/smol-summarize/train", SUMMARIZE_FIT, 0.05),
+            ("smoltalk/smol-rewrite/train", REWRITE_FIT, 0.05),
+            ("Explore_Instruct_Rewriting_32k/train", EXPLORE_REWRITE, 0.05),
+        )
+        for prefix, src, holdout in families:
+            pairs = self._pairs_for_eval(src, 64, holdout)
+            if not pairs:
+                continue
+            preds = _generate(model, tokenizer, [p for p, _ in pairs], 160, self.m_cfg.seq_len, self.device)
+            rouge = [rouge_l_f1(pred, gold) for pred, (_, gold) in zip(preds, pairs)]
+            words = [len(pred.split()) for pred in preds]
+            out[f"{prefix}/rouge_l"] = sum(rouge) / len(rouge)
+            out[f"{prefix}/mean_pred_words"] = sum(words) / len(words)
+        return out
+
+    def _family_lengths(self, model, tokenizer) -> dict[str, float]:
+        out: dict[str, float] = {}
+        families = (
+            ("squad_v2/validation", SQUAD_SPAN_EVAL, 0.0),
+            ("hotpot_qa/distractor/validation", HOTPOT_SPAN_EVAL, 0.0),
+            ("teapot-chat/train", TEAPOT_AGENT, 0.05),
+            ("ultrachat_200k/test_sft", ULTRACHAT_EVAL, 0.0),
+        )
+        for prefix, src, holdout in families:
+            pairs = self._pairs_for_eval(src, 32, holdout)
+            if not pairs:
+                continue
+            preds = _generate(model, tokenizer, [p for p, _ in pairs], 80, self.m_cfg.seq_len, self.device)
+            words = [len(pred.split()) for pred in preds]
+            out[f"{prefix}/mean_pred_words"] = sum(words) / len(words)
+        return out
+
+    def _write_fixed_samples(self, model, tokenizer, phase_name: str, step: int) -> None:
+        prompts = []
+        for spec in FIXED_SAMPLES:
+            if spec.get("kind") == "chat":
+                prompts.append(render_prompt([{"role": "user", "content": spec["user"]}]))
+            else:
+                user = f"Context:\n{spec['context']}\n\nQuestion: {spec['question']}"
+                prompts.append(
+                    render_prompt(
+                        [
+                            {"role": "system", "content": spec["system"]},
+                            {"role": "user", "content": user},
+                        ]
+                    )
+                )
+        preds = _generate(model, tokenizer, prompts, 80, self.m_cfg.seq_len, self.device)
+        SAMPLES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with SAMPLES_PATH.open("a", encoding="utf-8") as handle:
+            for spec, pred in zip(FIXED_SAMPLES, preds):
+                row = {
+                    "phase": phase_name,
+                    "step": step,
+                    "name": spec["name"],
+                    "gold": spec["gold"],
+                    "pred": pred,
+                    "abstain": is_abstention(pred),
+                }
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                print(f"   sample [{spec['name']}] gold={spec['gold'][:80]!r} pred={pred[:80]!r}")
+
+    def _check_stop(self, phase_name: str, step: int, flat: dict[str, float]) -> None:
+        history = getattr(self, "_val_history", [])
+        prev = history[-1] if history else None
+        reasons = collapse_reasons(flat, prev, history)
+        if prev:
+            f1_now = flat.get("synthqa/test/answerable_f1_no_json", flat.get("synthqa/test/answerable_f1"))
+            f1_prev = prev.get("synthqa/test/answerable_f1_no_json", prev.get("synthqa/test/answerable_f1"))
+            squad_now = flat.get("squad_v2/validation/answerable_f1")
+            squad_prev = prev.get("squad_v2/validation/answerable_f1")
+            len_now = flat.get("smoltalk/smol-summarize/train/mean_pred_words")
+            len_prev = prev.get("smoltalk/smol-summarize/train/mean_pred_words")
+            f1_drop = (
+                (f1_now is not None and f1_prev is not None and f1_now < f1_prev)
+                or (squad_now is not None and squad_prev is not None and squad_now < squad_prev)
+            )
+            longer = len_now is not None and len_prev is not None and len_now > len_prev
+            if f1_drop and longer:
+                print(
+                    " VAL_WARN  SQuAD/SynthQA F1 fell while summarize/rewrite length grew; "
+                    "cut summarize/rewrite before anything else"
+                )
+        history.append(dict(flat))
+        self._val_history = history
+        report = {
+            key: float(flat[key])
+            for key in (
+                "synthqa/test/answerable_f1",
+                "synthqa/test/answerable_f1_no_json",
+                "synthqa/test/answerable_f1_boolean",
+                "synthqa/test/answerable_f1_extraction",
+                "synthqa/test/answerable_f1_qa",
+                "synthqa/test/answerable_f1_summarization",
+                "synthqa/test/answerable_f1_json",
+                "synthqa/test/answerable_abstain",
+                "synthqa/test/unanswerable_abstain",
+                "squad_v2/validation/answerable_f1",
+                "squad_v2/validation/answerable_em",
+                "squad_v2/validation/answerable_abstain",
+                "squad_v2/validation/unanswerable_abstain",
+                "hotpot_qa/distractor/validation/f1",
+                "teapot-chat/train/chat_f1",
+                "ultrachat_200k/test_sft/loss",
+                "smoltalk/smol-summarize/train/loss",
+                "smoltalk/smol-rewrite/train/loss",
+                "Explore_Instruct_Rewriting_32k/train/loss",
+                "smoltalk/smol-summarize/train/rouge_l",
+                "smoltalk/smol-rewrite/train/rouge_l",
+                "Explore_Instruct_Rewriting_32k/train/rouge_l",
+                "synthqa/test/mean_pred_words",
+                "smoltalk/smol-summarize/train/mean_pred_words",
+                "smoltalk/smol-rewrite/train/mean_pred_words",
+                "Explore_Instruct_Rewriting_32k/train/mean_pred_words",
+            )
+            if key in flat
+        }
+        print(f" VAL_REPORT  {phase_name}  step {step}  {json.dumps(report)}")
+        if not reasons:
+            return
+        payload = {"phase": phase_name, "step": step, "reasons": reasons, "metrics": report}
+        COLLAPSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        COLLAPSE_PATH.write_text(json.dumps(payload, indent=2) + "\n")
+        print(f" VAL_COLLAPSE  stopping  {'; '.join(reasons)}")
+        raise SystemExit(0)
+
+
+def build_config() -> TrainingConfig:
+    checkpoints = CheckpointRule(every_tokens=EVAL_EVERY_TOKENS, every_percent=100.0)
+    supervised = TrainingPhase(
+        name="sft",
+        token_budget=TOKEN_BUDGET,
+        datasets=_mix_datasets(),
+        eval_datasets=[
+            DatasetSpec(source=SYNTHQA_EVAL, target_tokens=200_000),
+            DatasetSpec(source=SQUAD_SPAN_EVAL, target_tokens=200_000),
+            DatasetSpec(source=HOTPOT_SPAN_EVAL, target_tokens=200_000),
+            DatasetSpec(source=TEAPOT_AGENT, target_tokens=200_000),
+            DatasetSpec(source=ULTRACHAT_EVAL, target_tokens=200_000),
+            DatasetSpec(source=SUMMARIZE_FIT, target_tokens=200_000),
+            DatasetSpec(source=REWRITE_FIT, target_tokens=200_000),
+            DatasetSpec(source=EXPLORE_REWRITE, target_tokens=200_000),
+            DatasetSpec(source=fineweb_edu.train, target_tokens=1_000_000),
+        ],
+        lr=3e-4,
+        compile=False,
+        checkpoint=checkpoints,
+        before_batch=[set_reasoning_effort_clean_r1, freeze_embedder_clean_r1],
+        fork=False,
+        task_eval=False,
+        eval_during=True,
+        save=True,
+        reset_step=True,
+    )
+    return TrainingConfig(
+        model=ModelConfig(
+            model_type="custom",
+            hidden_size=768,
+            num_hidden_layers=16,
+            num_attention_heads=12,
+            num_key_value_heads=4,
+            intermediate_size=2048,
+            max_position_embeddings=2048,
+            custom_config_cls=build_rag_config,
+            custom_model_cls=TeapotForCausalLM,
+        ),
+        phases=[supervised],
+        tokenizer="HuggingFaceTB/SmolLM2-135M",
+        chat_format="smollm",
+        init_from=INIT_FROM,
+        batch_size=8,
+        grad_accum=16,
+        lr=3e-4,
+        compile=False,
+        weight_decay=0.1,
+        eval_every_tokens=EVAL_EVERY_TOKENS,
+        eval_every_percent=100.0,
+    )
+
+
+def report_all_fit() -> int:
+    stats = [
+        family_fit_stats(ULTRACHAT_FIT, "UltraChat", cap=1500),
+        family_fit_stats(SUMMARIZE_FIT, "smol-summarize", cap=1500),
+        family_fit_stats(REWRITE_FIT, "smol-rewrite", cap=1500),
+        family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=2500),
+        family_fit_stats(SYNTHQA_AGENT_ANS, "SynthQA-ans", cap=800),
+        family_fit_stats(SYNTHQA_AGENT_UNANS, "SynthQA-unans", cap=200),
+        family_fit_stats(HARDNEG_SQUAD, "hard-neg", cap=400),
+        family_fit_stats(SQUAD_SPAN_ANS, "SQuAD-ans", cap=400),
+        family_fit_stats(HOTPOT_SPAN, "Hotpot", cap=400),
+        family_fit_stats(TEAPOT_AGENT, "teapot-chat", cap=800),
+    ]
+    overflow = sum(item["overflow"] for item in stats)
+    print(f" overflow_total={overflow} fit_skips={_FIT_SKIPS}")
+    return overflow
+
+
+def main():
+    from transformers import AutoTokenizer
+    from teapottrainer.chat_formats import push_chat_format
+
+    push_chat_format("smollm")
+    tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    set_tokenizer(tokenizer)
+    print(
+        " Retriever: teapotembedding cosine pack_messages on overflowing UltraChat; "
+        "this repo has no pack_top_k=32 and no recency slope. This run freezes the "
+        "embedder and keeps every example in 2048, so retrieval_loss is skipped."
+    )
+    lock_mix(tokenizer)
+    overflow = report_all_fit()
+    if overflow:
+        print(f" WARNING overflow={overflow} (expected 0)")
+    config = build_config()
+    trainer = CleanSftTrainer(config=config)
+    trainer.eval_example_cap = 1000
+    trainer.lm_eval_batches = 64
+    trainer.train(fresh=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,191 @@
+"""Lock the clean 63B SFT recipe. train.py is the 2191bc mix."""
+
+import train_clean_sft as clean
+from train_clean_sft import (
+    EVAL_EVERY_TOKENS,
+    EXPLORE_TOKENS,
+    FINEWEB_TOKENS,
+    HARDNEG_TOKENS,
+    HOTPOT_TOKENS,
+    INIT_FROM,
+    REWRITE_TOKENS,
+    SEQ_LEN,
+    SQUAD_ANS_TOKENS,
+    SQUAD_UNANS_TOKENS,
+    SUMMARIZE_TOKENS,
+    SYNTHQA_ANS_TOKENS,
+    SYNTHQA_CONTRAST_TOKENS,
+    SYNTHQA_UNANS_TOKENS,
+    TEAPOT_TOKENS,
+    TOKEN_BUDGET,
+    ULTRACHAT_TOKENS,
+    CleanSftTrainer,
+    build_config,
+    collapse_reasons,
+    format_explore_rewrite,
+    format_synthqa_agent_answerable,
+    format_ultrachat_fit,
+    freeze_embedder_clean_r1,
+    rouge_l_f1,
+    set_reasoning_effort_clean_r1,
+)
+
+
+def _fn(spec):
+    source = spec.source
+    return None if source.chat_template_fn is None else source.chat_template_fn.__name__
+
+
+def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
+    config = build_config()
+    assert config.init_from == INIT_FROM
+    assert "pretrain_63000018944tok" in config.init_from
+    assert not config.init_from.endswith("_sft")
+    assert "dcbbef" not in config.init_from
+    assert "c361db" not in config.init_from
+    assert "21e474" not in config.init_from
+    assert config.compile is False
+    assert config.lr == 3e-4
+    assert config.chat_format == "smollm"
+    assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 20_000_000
+
+    phase = config.phases[0]
+    assert phase.token_budget == TOKEN_BUDGET == 200_000_000
+    assert phase.lr == 3e-4
+    assert phase.checkpoint.every_tokens == 20_000_000
+    assert phase.compile is False
+    assert phase.before_batch[0] is set_reasoning_effort_clean_r1
+    assert phase.before_batch[1] is freeze_embedder_clean_r1
+    assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
+
+    names = [_fn(spec) for spec in phase.datasets]
+    assert "format_synthqa_agent_answerable" in names
+    assert "format_synthqa_agent_unanswerable" in names
+    assert "format_synthqa_agent_contrastive" in names
+    assert "format_hardneg_squad" in names
+    assert "format_squad_span_answerable" in names
+    assert "format_squad_span_unanswerable" in names
+    assert "format_hotpot_span" in names
+    assert "format_teapot_fit" in names
+    assert "format_ultrachat_fit" in names
+    assert "format_explore_rewrite" in names
+    train_subsets = {spec.source.subset for spec in phase.datasets}
+    assert "smol-summarize" in train_subsets
+    assert "smol-rewrite" in train_subsets
+    train_names = {spec.source.name for spec in phase.datasets}
+    assert "Wanfq/Explore_Instruct_Rewriting_32k" in train_names
+    train_keys = {(spec.source.name, spec.source.subset, _fn(spec)) for spec in phase.datasets}
+    assert ("nvidia/When2Call", "train_sft", "format_when2call_ask") not in train_keys
+    assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
+
+    assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
+    assert abs(SQUAD_ANS_TOKENS - 2 * SQUAD_UNANS_TOKENS) <= 1
+    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 26_000_000
+    assert ULTRACHAT_TOKENS == 88_000_000
+    assert SUMMARIZE_TOKENS == 8_000_000
+    assert REWRITE_TOKENS == 4_000_000
+    assert EXPLORE_TOKENS == 4_000_000
+    assert FINEWEB_TOKENS == 12_000_000
+    assert HOTPOT_TOKENS == 14_000_000
+    assert HARDNEG_TOKENS >= 0
+    assert TEAPOT_TOKENS <= 8_000_000
+
+    eval_names = {(spec.source.name, spec.source.split, spec.source.subset) for spec in phase.eval_datasets}
+    assert ("teapotai/synthqa", "test", None) in eval_names
+    assert ("rajpurkar/squad_v2", "validation", None) in eval_names
+    assert ("hotpotqa/hotpot_qa", "validation", "distractor") in eval_names
+    assert ("teapotai/teapot-chat", "train", None) in eval_names
+    assert ("HuggingFaceH4/ultrachat_200k", "test_sft", None) in eval_names
+    assert ("HuggingFaceTB/smoltalk", "train", "smol-summarize") in eval_names
+    assert ("HuggingFaceTB/smoltalk", "train", "smol-rewrite") in eval_names
+    assert ("Wanfq/Explore_Instruct_Rewriting_32k", "train", None) in eval_names
+    sample_names = {spec["name"] for spec in clean.FIXED_SAMPLES}
+    assert "summarize_nsf" in sample_names
+    assert "rewrite_formal" in sample_names
+    assert "explore_rewrite_professional" in sample_names
+    assert CleanSftTrainer is not None
+
+
+def test_json_rows_dropped_from_synthqa_train():
+    clean._SQUAD_ALL = []
+    clean._SQUAD_BY_TITLE = {}
+    clean._SYNTHQA_PASSAGES = []
+    assert format_synthqa_agent_answerable({"type": "json", "context": "c", "question": "q", "answer": "a"}) is None
+    kept = format_synthqa_agent_answerable(
+        {"type": "qa", "context": "The Kremlin is in Moscow.", "question": "Where is the Kremlin?", "answer": "Moscow."}
+    )
+    assert kept is None or kept[1] == "Moscow."
+
+
+def test_explore_rewrite_formatter_fits():
+    clean._TOKENIZER = None
+    pair = format_explore_rewrite(
+        {
+            "instruction": "Rewrite this sentence to make it more professional for a business report.",
+            "input": "Our team worked very hard to complete the project on time, despite several setbacks.",
+            "output": "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline.",
+        }
+    )
+    assert pair is not None
+    prompt, answer = pair[-1]
+    assert "professional" in prompt
+    assert "diligently" in answer
+    assert format_explore_rewrite({"instruction": "x", "input": "y", "output": ""}) is None
+
+
+def test_ultrachat_drops_oldest_turns():
+    long_user = "context " * 1200
+    row = {
+        "messages": [
+            {"role": "user", "content": long_user},
+            {"role": "assistant", "content": "first reply"},
+            {"role": "user", "content": "short followup"},
+            {"role": "assistant", "content": "ok"},
+        ]
+    }
+    pairs = format_ultrachat_fit(row)
+    assert pairs is not None
+    prompt, answer = pairs[-1]
+    assert answer == "ok"
+    assert clean._raw_len(prompt, answer) <= SEQ_LEN
+
+
+def test_r1_hook_always_sets_one():
+    class Probe:
+        def __init__(self):
+            self.config = type("Config", (), {"reasoning_effort": 9})()
+
+    probe = Probe()
+    set_reasoning_effort_clean_r1(probe, "sft")
+    assert probe.config.reasoning_effort == 1
+    set_reasoning_effort_clean_r1(probe, "pretrain")
+    assert probe.config.reasoning_effort == 1
+
+
+def test_collapse_reasons_false_refusal_and_f1_drop():
+    now = {
+        "synthqa/test/answerable_abstain": 0.20,
+        "synthqa/test/unanswerable_abstain": 0.70,
+        "squad_v2/validation/answerable_abstain": 0.01,
+        "squad_v2/validation/unanswerable_abstain": 0.70,
+        "squad_v2/validation/answerable_f1": 0.50,
+    }
+    reasons = collapse_reasons(now, None, [])
+    assert any("false refusal" in row for row in reasons)
+    prev = dict(now)
+    prev["synthqa/test/answerable_abstain"] = 0.05
+    prev["squad_v2/validation/answerable_f1"] = 0.60
+    now["synthqa/test/answerable_abstain"] = 0.05
+    reasons = collapse_reasons(now, prev, [prev])
+    assert any("squad F1" in row for row in reasons)
+    low_unans = dict(now)
+    low_unans["synthqa/test/unanswerable_abstain"] = 0.40
+    low_unans["squad_v2/validation/answerable_f1"] = 0.50
+    reasons = collapse_reasons(low_unans, now, [now])
+    assert any("unans abstain" in row for row in reasons)
+
+
+def test_rouge_l_local_not_in_scorer():
+    assert rouge_l_f1("the cat sat", "the cat sat") == 1.0
+    assert rouge_l_f1("the cat sat on the mat", "the cat sat") > 0.4
+    assert rouge_l_f1("", "hello") == 0.0
