@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# 5-try watchdog for clean 63B SFT SynthQA-style continuation. Does not launch train.py.
-# Separate log so c38200 VAL_REPORTs are not mistaken for this run.
+# 5-try watchdog for rewrite/reformat/JSON FT from sft-dcbf9a-5m. Does not launch train.py.
+# Separate log so dcbf9a VAL_REPORTs are not mistaken for this run.
 set -u
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONUNBUFFERED=1
 unset TORCH_COMPILE
-LOG=logs/clean_sft_lowlr.log
-TRAIN_PID_FILE=logs/clean_sft_lowlr.pid
-WATCHDOG_PID_FILE=logs/clean_sft_lowlr.watchdog.pid
+LOG=logs/clean_sft_rewrite.log
+TRAIN_PID_FILE=logs/clean_sft_rewrite.pid
+WATCHDOG_PID_FILE=logs/clean_sft_rewrite.watchdog.pid
 PYTHON=/home/zclarke/ml_env/bin/python3
 mkdir -p logs
 echo $$ > "$WATCHDOG_PID_FILE"

@@ -35,6 +35,7 @@ from train_clean_sft import (
     freeze_embedder_synthqa_style_r1,
     freeze_embedder_synthqa_noleak_r1,
     freeze_embedder_synthqa_lowlr_r1,
+    freeze_embedder_rewrite_json_r1,
     is_copy_input,
     is_writing_refusal,
     qna_abstain_share,
@@ -44,6 +45,12 @@ from train_clean_sft import (
     set_reasoning_effort_synthqa_style_r1,
     set_reasoning_effort_synthqa_noleak_r1,
     set_reasoning_effort_synthqa_lowlr_r1,
+    set_reasoning_effort_rewrite_json_r1,
+    format_synthqa_json,
+    format_explore_reformat,
+    JSON_SYSTEM,
+    REFORMAT_TOKENS,
+    SYNTHQA_JSON_TOKENS,
 )
 
 
@@ -55,7 +62,7 @@ def _fn(spec):
 def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     config = build_config()
     assert config.init_from == INIT_FROM
-    assert "2caea0" in config.init_from
+    assert "dcbf9a" in config.init_from
     assert "sft_best_combined" in config.init_from
     assert "a5c415" not in config.init_from
     assert "9d0312" not in config.init_from
@@ -64,36 +71,30 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "c361db" not in config.init_from
     assert "21e474" not in config.init_from
     assert config.compile is False
-    assert config.lr == clean.PEAK_LR == 2e-5
+    assert config.lr == clean.PEAK_LR == 3e-5
     assert config.chat_format == "smollm"
-    assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 5_000_000
+    assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 1_000_000
 
     phase = config.phases[0]
-    assert phase.token_budget == TOKEN_BUDGET == 80_000_000
-    assert phase.lr == 2e-5
-    assert phase.checkpoint.every_tokens == 5_000_000
+    assert phase.token_budget == TOKEN_BUDGET == 6_000_000
+    assert phase.lr == 3e-5
+    assert phase.checkpoint.every_tokens == 1_000_000
     assert phase.compile is False
-    assert phase.before_batch[0] is set_reasoning_effort_synthqa_lowlr_r1
-    assert phase.before_batch[1] is freeze_embedder_synthqa_lowlr_r1
+    assert phase.before_batch[0] is set_reasoning_effort_rewrite_json_r1
+    assert phase.before_batch[1] is freeze_embedder_rewrite_json_r1
     assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
 
     names = [_fn(spec) for spec in phase.datasets]
-    assert "format_synthqa_agent_answerable" in names
-    assert "format_synthqa_agent_unanswerable" in names
-    assert "format_synthqa_agent_contrastive" in names
-    assert "format_squad_contrastive" in names
-    assert "format_hardneg_hotpot_noleak" in names
-    assert "format_hardneg_hotpot" not in names
-    assert "format_squad_answerable" in names
-    assert "format_squad_unanswerable" in names
-    assert "format_hardneg_squad" not in names
-    assert "format_squad_span_answerable" not in names
-    assert "format_hotpot_span" in names
-    assert "format_teapot_fit" in names
     assert "format_ultrachat_fit" in names
     assert "format_explore_rewrite" in names
+    assert "format_explore_reformat" in names
+    assert "format_synthqa_json" in names
+    assert "format_synthqa_replay" in names
+    assert "format_squad_answerable" in names
+    assert "format_synthqa_agent_unanswerable" not in names
+    assert "format_hardneg_hotpot_noleak" not in names
     train_subsets = {spec.source.subset for spec in phase.datasets}
-    assert "smol-summarize" in train_subsets
+    assert "smol-summarize" not in train_subsets
     assert "smol-rewrite" in train_subsets
     train_names = {spec.source.name for spec in phase.datasets}
     assert "Wanfq/Explore_Instruct_Rewriting_32k" in train_names
@@ -101,38 +102,24 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert ("nvidia/When2Call", "train_sft", "format_when2call_ask") not in train_keys
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
 
-    assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
-    assert SYNTHQA_ANS_TOKENS == 16_750_000
-    assert SYNTHQA_UNANS_TOKENS == 200_000
-    assert SYNTHQA_CONTRAST_TOKENS == 50_000
-    assert SQUAD_UNANS_TOKENS == 400_000
-    assert SQUAD_ANS_TOKENS == 10_400_000
-    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 10_800_000
-    assert ULTRACHAT_TOKENS == TOKEN_BUDGET - (
-        SYNTHQA_ANS_TOKENS
-        + SYNTHQA_UNANS_TOKENS
-        + SYNTHQA_CONTRAST_TOKENS
-        + HARDNEG_TOKENS
-        + SQUAD_ANS_TOKENS
-        + SQUAD_UNANS_TOKENS
-        + HOTPOT_TOKENS
-        + TEAPOT_TOKENS
-        + FINEWEB_TOKENS
-        + SUMMARIZE_TOKENS
-        + REWRITE_TOKENS
-        + EXPLORE_TOKENS
-    )
-    assert SUMMARIZE_TOKENS == 3_200_000
-    assert REWRITE_TOKENS == 1_600_000
-    assert EXPLORE_TOKENS == 2_400_000
-    assert FINEWEB_TOKENS == 2_000_000
-    assert HOTPOT_TOKENS == 6_000_000
-    assert HARDNEG_TOKENS == 100_000
-    assert TEAPOT_TOKENS == 8_000_000
-    abstain, qna, share = qna_abstain_share()
-    assert 0.015 <= share <= 0.05
-    assert ULTRACHAT_TOKENS >= 28_000_000
-    assert clean.PRIOR_BEST_SYNTHQA_F1 > 0.38
+    assert SYNTHQA_ANS_TOKENS == 500_000
+    assert SYNTHQA_JSON_TOKENS == 700_000
+    assert SYNTHQA_UNANS_TOKENS == 0
+    assert SYNTHQA_CONTRAST_TOKENS == 0
+    assert SQUAD_UNANS_TOKENS == 0
+    assert SQUAD_ANS_TOKENS == 300_000
+    assert REFORMAT_TOKENS == 400_000
+    assert SUMMARIZE_TOKENS == 0
+    assert REWRITE_TOKENS == 2_200_000
+    assert EXPLORE_TOKENS == 1_900_000
+    assert FINEWEB_TOKENS == 0
+    assert HOTPOT_TOKENS == 0
+    assert HARDNEG_TOKENS == 0
+    assert TEAPOT_TOKENS == 0
+    assert ULTRACHAT_TOKENS == 0
+    replay = SYNTHQA_ANS_TOKENS + SQUAD_ANS_TOKENS
+    assert 0.10 <= replay / TOKEN_BUDGET <= 0.16
+    assert clean.PRIOR_BEST_SYNTHQA_F1 == 0.387
     assert clean.SQUAD_F1_FLOOR == 0.62
     eval_roles = {spec.source.role for spec in phase.eval_datasets}
     assert "eval_cached" in eval_roles
@@ -140,9 +127,6 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     eval_names = {(spec.source.name, spec.source.split, spec.source.subset) for spec in phase.eval_datasets}
     assert ("teapotai/synthqa", "test", None) in eval_names
     assert ("rajpurkar/squad_v2", "validation", None) in eval_names
-    assert ("hotpotqa/hotpot_qa", "validation", "distractor") in eval_names
-    assert ("teapotai/teapot-chat", "train", None) in eval_names
-    assert ("HuggingFaceH4/ultrachat_200k", "test_sft", None) in eval_names
     assert ("HuggingFaceTB/smoltalk", "train", "smol-summarize") in eval_names
     assert ("HuggingFaceTB/smoltalk", "train", "smol-rewrite") in eval_names
     assert ("Wanfq/Explore_Instruct_Rewriting_32k", "train", None) in eval_names
@@ -152,7 +136,47 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "explore_rewrite_professional" in sample_names
     assert "rewrite_reformat_bullets" in sample_names
     assert "multiturn_kremlin" in sample_names
+    assert "json_sale_year" in sample_names
     assert CleanSftTrainer is not None
+
+
+def test_json_formatter_uses_json_system_and_skips_invalid():
+    clean._SYNTHQA_PASSAGES = []
+    kept = format_synthqa_json(
+        {
+            "type": "json",
+            "context": "The Kremlin is in Moscow.",
+            "question": "output json",
+            "answer": '{"city": "Moscow"}',
+        }
+    )
+    assert kept is not None
+    prompt, answer = kept
+    assert JSON_SYSTEM in prompt
+    assert AGENT_SYSTEM not in prompt
+    assert answer == '{"city": "Moscow"}'
+    assert format_synthqa_json({"type": "qa", "context": "c", "question": "q", "answer": '{"a":1}'}) is None
+    assert format_synthqa_json(
+        {"type": "json", "context": "c", "question": "q", "answer": "Submitting resume"}
+    ) is None
+
+
+def test_explore_reformat_keeps_list_instructions():
+    kept = format_explore_reformat(
+        {
+            "instruction": "Separate the following text into bullet points for a presentation.",
+            "input": "The advantages include speed and cost.",
+            "output": "- Speed\n- Cost",
+        }
+    )
+    assert kept is not None
+    assert format_explore_reformat(
+        {
+            "instruction": "Rewrite this sentence to make it more professional for a business report.",
+            "input": "Our team worked very hard.",
+            "output": "The team completed the work diligently.",
+        }
+    ) is None
 
 
 def test_json_rows_dropped_from_synthqa_train():
@@ -242,6 +266,8 @@ def test_r1_hook_always_sets_one():
     set_reasoning_effort_synthqa_noleak_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
     set_reasoning_effort_synthqa_lowlr_r1(probe, "sft")
+    assert probe.config.reasoning_effort == 1
+    set_reasoning_effort_rewrite_json_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
 
 
@@ -522,9 +548,8 @@ def test_squad_uses_probe_rag_not_packed_hardneg():
 
     push_chat_format("smollm")
     names = [_fn(spec) for spec in clean.build_config().phases[0].datasets]
-    assert "format_squad_answerable" in names
-    assert "format_squad_unanswerable" in names
-    assert "format_squad_contrastive" in names
+    squad_train = [name for name in names if name and "squad" in name]
+    assert squad_train == ["format_squad_answerable"]
     eval_names = [_fn(spec) for spec in clean.build_config().phases[0].eval_datasets]
     assert "format_squad" in eval_names
     row = {

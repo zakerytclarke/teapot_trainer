@@ -1,12 +1,10 @@
-"""Clean 63B SFT low-LR continuation from 2caea0 10M SynthQA-F1 best.
+"""Rewrite/reformat/JSON fine-tune from dcbf9a 5M SynthQA-F1 best.
 
-Do not edit train.py. r=1 only. Peak lr 2e-5 (short 2% warmup, cosine to 10%
-of peak). SynthQA unans and QnA abstain weight roughly halved vs 2caea0.
-Freed abstain tokens go to SynthQA answerable. Eval every 5M. Best checkpoint
-is SynthQA answerable F1 first, with copy FLAG, writing abstain, and SQuAD
-F1 ~0.62 as hard gates. Keep writing/UltraChat. SynthQA json is trained;
-apology/unable-to-answer golds are unans, not answerable. Every example fits
-in 2048. Shortfall from caps goes to UltraChat. Embedder frozen.
+Do not edit train.py. r=1 only. Peak lr 3e-5. Train rewrite + reformat +
+JSON-format with ~13% SynthQA/SQuAD replay. Eval every 1M. JSON uses a JSON
+system prompt (dcbf9a packed JSON under the sentence AGENT_SYSTEM). Publish
+a named HF revision only if rewrite/reformat samples improve and SynthQA F1
+stays >= 0.387. Never push main. Embedder frozen.
 """
 
 from __future__ import annotations
@@ -74,13 +72,11 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-# 2caea0 20M/30M rebound (F1 0.321/0.310, abstain 0.239/0.264). Continue from
-# the 10M SynthQA-F1 best at 2e-5. Select sft_best_combined by SynthQA
-# answerable F1. Seed so a worse F1 cannot overwrite 0.382.
-INIT_FROM = "runs/teapot-SmolLM2-135M-2caea0/checkpoints/sft_best_combined"
-TOKEN_BUDGET = 80_000_000
-PEAK_LR = 2e-5
-PRIOR_BEST_SYNTHQA_F1 = 0.38218587861532205  # 2caea0 10M; do not save a worse SynthQA F1
+# dcbf9a 5M F1 0.396. Rewrite/reformat/JSON-only fine-tune; 13% QnA replay.
+INIT_FROM = "runs/teapot-SmolLM2-135M-dcbf9a/checkpoints/sft_best_combined"
+TOKEN_BUDGET = 6_000_000
+PEAK_LR = 3e-5
+PRIOR_BEST_SYNTHQA_F1 = 0.387  # publish floor; do not save a worse SynthQA F1
 SQUAD_F1_FLOOR = 0.62
 PUBLISHED_SYNTHQA_F1 = 0.387
 SEQ_LEN = 2048
@@ -92,12 +88,19 @@ HOLDOUT_DIR = Path("logs/eval_holdouts")
 EVAL_TABLE_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
 )
-EVAL_EVERY_TOKENS = 5_000_000  # short evals; harvest SynthQA F1 every 5M
+REWRITE_SAMPLES_PATH = Path(
+    "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/rewrite-reformat-finetune.md"
+)
+EVAL_EVERY_TOKENS = 1_000_000
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
     "the context. If the context does not contain the answer, reply exactly: "
     f"{ABSTAIN_TEXT}"
+)
+JSON_SYSTEM = (
+    "You are a helpful assistant. Reply with JSON using only the context. "
+    f"If the context does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
 )
 SPAN_SYSTEM = (
     "Answer with the shortest span from the context. "
@@ -206,6 +209,23 @@ def set_reasoning_effort_synthqa_lowlr_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_synthqa_lowlr_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_rewrite_json_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume dcbf9a."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_rewrite_json_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -537,6 +557,32 @@ def format_synthqa_agent_contrastive(row: dict) -> tuple[str, str] | None:
     )
 
 
+def format_synthqa_json(row: dict) -> tuple[str, str] | None:
+    """JSON-type rows with parseable JSON gold, JSON system (not sentence AGENT)."""
+    if row.get("type") != "json":
+        return None
+    context = _as_text(row.get("context"))
+    question = _as_text(row.get("question"))
+    answer = _as_text(row.get("answer")).strip()
+    if not context or not question or not answer or is_abstention(answer):
+        return None
+    try:
+        json.loads(answer)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    prompt = _rag_prompt(context, question, JSON_SYSTEM)
+    if not _fits(prompt, answer):
+        return None
+    return prompt, answer
+
+
+def format_synthqa_replay(row: dict) -> tuple[str, str] | None:
+    """QnA replay without JSON so JSON is not trained as a short sentence."""
+    if row.get("type") == "json":
+        return None
+    return format_synthqa_agent_answerable(row)
+
+
 def format_synthqa_eval(row: dict) -> tuple[str, str] | None:
     """Eval keeps json so per-type F1 can be reported. No distractors."""
     context = _as_text(row.get("context"))
@@ -745,9 +791,29 @@ def format_explore_rewrite_eval(row: dict) -> list[tuple[str, str]] | None:
     return format_explore_rewrite(row, filter_near_copy=False)
 
 
+_REFORMAT_HINTS = (
+    "bullet",
+    "numbered",
+    "reformat",
+    "as a list",
+    "into a list",
+    "to a list",
+    "bullet points",
+)
+
+
+def format_explore_reformat(row: dict) -> list[tuple[str, str]] | None:
+    instruction = str(row.get("instruction") or "").lower()
+    if not any(hint in instruction for hint in _REFORMAT_HINTS):
+        return None
+    return format_explore_rewrite(row, filter_near_copy=False)
+
+
 SYNTHQA_AGENT_ANS = SYNTHQA.formatted(format_synthqa_agent_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_AGENT_UNANS = SYNTHQA.formatted(format_synthqa_agent_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_AGENT_CONTRAST = SYNTHQA.formatted(format_synthqa_agent_contrastive, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_JSON = SYNTHQA.formatted(format_synthqa_json, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_REPLAY = SYNTHQA.formatted(format_synthqa_replay, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_EVAL = SYNTHQA_TEST.formatted(format_synthqa_eval, token_loss_weight_fn=_SPAN_WEIGHT)
 # 2191bc probe SQuAD: gold-only RAG_SYSTEM, not packed SPAN_SYSTEM / gold-removed hard-neg.
 SQUAD_SPAN_ANS = SQUAD_V2_ANSWERABLE
@@ -767,32 +833,39 @@ EXPLORE_REWRITE = DatasetSourceConfig(
     split="train",
     is_sft=True,
 ).formatted(format_explore_rewrite, token_loss_weight_fn=_STOP_WEIGHT, metric="sft_loss")
+EXPLORE_REFORMAT = DatasetSourceConfig(
+    name="Wanfq/Explore_Instruct_Rewriting_32k",
+    split="train",
+    is_sft=True,
+).formatted(format_explore_reformat, token_loss_weight_fn=_STOP_WEIGHT, metric="sft_loss")
 SUMMARIZE_EVAL = SUMMARIZE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# 2caea0 30M rebound: halve SynthQA unans and QnA abstain vs 4.4% mix.
-# Freed 750k goes to SynthQA answerable.
-SYNTHQA_ANS_TOKENS = 16_750_000
-SYNTHQA_UNANS_TOKENS = 200_000
-SYNTHQA_CONTRAST_TOKENS = 50_000
-HARDNEG_SQUAD_TOKENS = 50_000
-HARDNEG_HOTPOT_TOKENS = 50_000
+# Rewrite/reformat/JSON 6M + 13% QnA replay. Unused families stay 0.
+SYNTHQA_JSON_TOKENS = 700_000
+SYNTHQA_ANS_TOKENS = 500_000  # replay, no json
+SYNTHQA_UNANS_TOKENS = 0
+SYNTHQA_CONTRAST_TOKENS = 0
+HARDNEG_SQUAD_TOKENS = 0
+HARDNEG_HOTPOT_TOKENS = 0
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
-SQUAD_ANS_TOKENS = 10_400_000
-SQUAD_UNANS_TOKENS = 400_000
-HOTPOT_TOKENS = 6_000_000
-TEAPOT_TOKENS = 8_000_000
-FINEWEB_TOKENS = 2_000_000
-SUMMARIZE_TOKENS = 3_200_000
-REWRITE_TOKENS = 1_600_000
-EXPLORE_TOKENS = 2_400_000
+SQUAD_ANS_TOKENS = 300_000
+SQUAD_UNANS_TOKENS = 0
+HOTPOT_TOKENS = 0
+TEAPOT_TOKENS = 0
+FINEWEB_TOKENS = 0
+SUMMARIZE_TOKENS = 0
+REWRITE_TOKENS = 2_200_000
+EXPLORE_TOKENS = 1_900_000
+REFORMAT_TOKENS = 400_000
 
 
 def _family_used() -> int:
     return (
-        SYNTHQA_ANS_TOKENS
+        SYNTHQA_JSON_TOKENS
+        + SYNTHQA_ANS_TOKENS
         + SYNTHQA_UNANS_TOKENS
         + SYNTHQA_CONTRAST_TOKENS
         + HARDNEG_TOKENS
@@ -804,6 +877,7 @@ def _family_used() -> int:
         + SUMMARIZE_TOKENS
         + REWRITE_TOKENS
         + EXPLORE_TOKENS
+        + REFORMAT_TOKENS
     )
 
 
@@ -880,73 +954,45 @@ def qna_abstain_share() -> tuple[int, int, float]:
 
 
 def lock_mix(tokenizer) -> None:
-    """Cap small families so they cannot retire. Slack to UltraChat.
-
-    Do not reset SynthQA ans back to a 2:1 family split. This continuation
-    keeps SynthQA unans tiny (false-refusal is the gap vs published 0.387)
-    and lets teapot-chat rise to 8M. Slack still goes to UltraChat.
-    """
-    global SYNTHQA_UNANS_TOKENS, HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
-
-    # Count only the tiny families. Full SynthQA-ans/contrast packing would burn
-    # the overnight budget on CPU before the GPU starts.
-    n_unans, ep_unans = _epoch_tokens(SYNTHQA_AGENT_UNANS, tokenizer)
-    n_tea, ep_tea = _epoch_tokens(TEAPOT_AGENT, tokenizer)
-    print(f" epoch synthqa unans n={n_unans} tok={ep_unans:,}; teapot n={n_tea} tok={ep_tea:,}")
-
-    unans_cap = min(UNANS_PASSES * ep_unans, ep_unans * 41) if ep_unans else SYNTHQA_UNANS_TOKENS
-    SYNTHQA_UNANS_TOKENS = min(SYNTHQA_UNANS_TOKENS, unans_cap)
-    teapot_cap = min(TEAPOT_PASSES * ep_tea, 8_000_000) if ep_tea else TEAPOT_TOKENS
-    TEAPOT_TOKENS = min(TEAPOT_TOKENS, teapot_cap)
-
+    """Rewrite/JSON mix is fully specified. Do not dump slack into UltraChat."""
+    global HARDNEG_TOKENS, ULTRACHAT_TOKENS
     HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
-    ULTRACHAT_TOKENS = TOKEN_BUDGET - _family_used()
+    ULTRACHAT_TOKENS = 0
+    used = _family_used()
+    if used != TOKEN_BUDGET:
+        raise ValueError(f"mix uses {used:,} tokens, budget {TOKEN_BUDGET:,}")
     print_mix()
 
 
 def print_mix() -> None:
     families = [
-        ("UltraChat", ULTRACHAT_TOKENS),
-        ("smol-summarize", SUMMARIZE_TOKENS),
         ("smol-rewrite", REWRITE_TOKENS),
         ("Explore-Instruct rewrite", EXPLORE_TOKENS),
-        ("SynthQA", SYNTHQA_ANS_TOKENS + SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS),
-        ("hard-neg", HARDNEG_TOKENS),
-        ("SQuAD", SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS),
-        ("Hotpot", HOTPOT_TOKENS),
-        ("teapot-chat", TEAPOT_TOKENS),
-        ("FineWeb-Edu", FINEWEB_TOKENS),
+        ("Explore reformat", REFORMAT_TOKENS),
+        ("SynthQA JSON", SYNTHQA_JSON_TOKENS),
+        ("SynthQA replay", SYNTHQA_ANS_TOKENS),
+        ("SQuAD replay", SQUAD_ANS_TOKENS),
     ]
     print(" locked mix:")
     for name, tokens in families:
+        if not tokens:
+            continue
         pct = 100.0 * tokens / TOKEN_BUDGET
         print(f"  {name}: {tokens:,} ({pct:.1f}%)")
-    print(
-        f"  synthqa parts ans={SYNTHQA_ANS_TOKENS:,} unans={SYNTHQA_UNANS_TOKENS:,} "
-        f"contrast={SYNTHQA_CONTRAST_TOKENS:,}; squad ans={SQUAD_ANS_TOKENS:,} unans={SQUAD_UNANS_TOKENS:,}; "
-        f"squad contrast={HARDNEG_SQUAD_TOKENS:,} hardneg hotpot={HARDNEG_HOTPOT_TOKENS:,}"
-    )
-    abstain, qna, share = qna_abstain_share()
-    print(f"  QnA abstain-targets {abstain:,} / {qna:,} = {100.0 * share:.1f}%")
+    replay = SYNTHQA_ANS_TOKENS + SQUAD_ANS_TOKENS
+    print(f"  QnA replay {replay:,} / {TOKEN_BUDGET:,} = {100.0 * replay / TOKEN_BUDGET:.1f}%")
 
 
 def _mix_datasets() -> list[DatasetSpec]:
-    return [
-        DatasetSpec(source=ULTRACHAT_FIT, target_tokens=ULTRACHAT_TOKENS, weight=ULTRACHAT_TOKENS / 1_000_000),
-        DatasetSpec(source=SUMMARIZE_FIT, target_tokens=SUMMARIZE_TOKENS, weight=SUMMARIZE_TOKENS / 1_000_000),
+    specs = [
         DatasetSpec(source=REWRITE_FIT, target_tokens=REWRITE_TOKENS, weight=REWRITE_TOKENS / 1_000_000),
         DatasetSpec(source=EXPLORE_REWRITE, target_tokens=EXPLORE_TOKENS, weight=EXPLORE_TOKENS / 1_000_000),
-        DatasetSpec(source=SYNTHQA_AGENT_ANS, target_tokens=SYNTHQA_ANS_TOKENS, weight=max(SYNTHQA_ANS_TOKENS / 1_000_000, 0.01)),
-        DatasetSpec(source=SYNTHQA_AGENT_UNANS, target_tokens=SYNTHQA_UNANS_TOKENS, weight=max(SYNTHQA_UNANS_TOKENS / 1_000_000, 0.01)),
-        DatasetSpec(source=SYNTHQA_AGENT_CONTRAST, target_tokens=SYNTHQA_CONTRAST_TOKENS, weight=max(SYNTHQA_CONTRAST_TOKENS / 1_000_000, 0.01)),
-        DatasetSpec(source=HARDNEG_SQUAD, target_tokens=HARDNEG_SQUAD_TOKENS, weight=HARDNEG_SQUAD_TOKENS / 1_000_000),
-        DatasetSpec(source=HARDNEG_HOTPOT, target_tokens=HARDNEG_HOTPOT_TOKENS, weight=HARDNEG_HOTPOT_TOKENS / 1_000_000),
-        DatasetSpec(source=SQUAD_SPAN_ANS, target_tokens=SQUAD_ANS_TOKENS, weight=SQUAD_ANS_TOKENS / 1_000_000),
-        DatasetSpec(source=SQUAD_SPAN_UNANS, target_tokens=SQUAD_UNANS_TOKENS, weight=SQUAD_UNANS_TOKENS / 1_000_000),
-        DatasetSpec(source=HOTPOT_SPAN, target_tokens=HOTPOT_TOKENS, weight=HOTPOT_TOKENS / 1_000_000),
-        DatasetSpec(source=TEAPOT_AGENT, target_tokens=TEAPOT_TOKENS, weight=max(TEAPOT_TOKENS / 1_000_000, 0.01)),
-        DatasetSpec(source=fineweb_edu.train, target_tokens=FINEWEB_TOKENS, weight=FINEWEB_TOKENS / 1_000_000),
+        DatasetSpec(source=EXPLORE_REFORMAT, target_tokens=REFORMAT_TOKENS, weight=max(REFORMAT_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SYNTHQA_JSON, target_tokens=SYNTHQA_JSON_TOKENS, weight=max(SYNTHQA_JSON_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SYNTHQA_REPLAY, target_tokens=SYNTHQA_ANS_TOKENS, weight=max(SYNTHQA_ANS_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SQUAD_SPAN_ANS, target_tokens=SQUAD_ANS_TOKENS, weight=max(SQUAD_ANS_TOKENS / 1_000_000, 0.01)),
     ]
+    return [spec for spec in specs if spec.target_tokens > 0]
 
 
 FIXED_SAMPLES = (
@@ -1063,6 +1109,14 @@ FIXED_SAMPLES = (
             "Question: Where is the Kremlin?"
         ),
         "gold": "The Kremlin is in Moscow.",
+    },
+    {
+        "name": "json_sale_year",
+        "kind": "rag",
+        "system": JSON_SYSTEM,
+        "context": "The shop sold Earl Grey in 2012 for $4, then in 2014 for $6.",
+        "question": "output the last sale price and year in Json",
+        "gold": '[{"price": 6, "year": 2014}]',
     },
 )
 
@@ -1420,6 +1474,96 @@ def append_eval_table(phase_name: str, step: int, flat: dict[str, float], score:
     EVAL_TABLE_PATH.write_text(text)
 
 
+REWRITE_EVAL_NAMES = (
+    "rewrite_formal",
+    "rewrite_reformat_bullets",
+    "summarize_nsf",
+    "squad_nsf_span",
+    "synthqa_unans_irishman",
+    "multiturn_kremlin",
+    "json_sale_year",
+)
+
+
+def _preview(text: str, n: int = 48) -> str:
+    collapsed = re.sub(r"\s+", " ", (text or "").strip())
+    if len(collapsed) <= n:
+        return collapsed
+    return collapsed[: n - 1] + "…"
+
+
+def append_rewrite_samples(phase_name: str, step: int, flat: dict[str, float], samples: list[dict]) -> None:
+    """Fill docs/rewrite-reformat-finetune.md eval table + sample dump. Never invent scores."""
+    now = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
+    tokens = tokens_from_phase(phase_name) or step
+    by_name = {row["name"]: row for row in samples}
+
+    def cell(key: str, digits: int = 3) -> str:
+        if key not in flat or not isinstance(flat[key], (int, float)):
+            return ""
+        return f"{flat[key]:.{digits}f}"
+
+    synthqa = cell("synthqa/test/answerable_f1")
+    squad = "/".join(
+        part
+        for part in (cell("squad_v2/validation/answerable_f1"), cell("squad_v2/validation/answerable_em"))
+        if part
+    )
+    rewrite = _preview(by_name.get("rewrite_formal", {}).get("pred", ""))
+    reformat = _preview(by_name.get("rewrite_reformat_bullets", {}).get("pred", ""))
+    summarize = _preview(by_name.get("summarize_nsf", {}).get("pred", ""))
+    notes = f"json={_preview(by_name.get('json_sale_year', {}).get('pred', ''), 32)}"
+    if flat.get("synthqa/test/answerable_f1") is not None:
+        try:
+            if float(flat["synthqa/test/answerable_f1"]) >= PUBLISHED_SYNTHQA_F1:
+                notes += " hub-eligible-if-rewrite-improved"
+        except (TypeError, ValueError):
+            pass
+    table_row = (
+        f"| {tokens} | {now} | {synthqa} | {squad} | {rewrite} | {reformat} | {summarize} | {notes} |"
+    )
+    path = REWRITE_SAMPLES_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = path.read_text() if path.exists() else ""
+    token_re = re.compile(rf"^\| {tokens} \|.*\n", re.M)
+    if token_re.search(text):
+        text = token_re.sub(table_row + "\n", text)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += table_row + "\n"
+
+    body_lines = [
+        f"## {tokens} tok samples ({now})",
+        "",
+        f"SynthQA F1 `{synthqa}` · SQuAD F1/EM `{squad}` · step `{step}` · phase `{phase_name}`",
+        "",
+    ]
+    for name in REWRITE_EVAL_NAMES:
+        row = by_name.get(name)
+        if row is None:
+            continue
+        body_lines.extend(
+            [
+                f"### {name}",
+                "",
+                f"**pred:** {row.get('pred', '')}",
+                "",
+                f"**gold:** {row.get('gold', '')}",
+                "",
+            ]
+        )
+    section = "\n".join(body_lines).rstrip() + "\n"
+    heading_re = re.compile(rf"^## {tokens} tok samples.*?(?=^## |\Z)", re.M | re.S)
+    if heading_re.search(text):
+        text = heading_re.sub(section + "\n", text)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "\n" + section
+    path.write_text(text)
+
+
 class CleanSftTrainer(TeapotTrainer):
     """r=1 eval every 10M with SynthQA-F1 best selection, writing metrics, and plan stop rules."""
 
@@ -1475,12 +1619,12 @@ class CleanSftTrainer(TeapotTrainer):
             synthqa_note = f"{synthqa_f1:.3f}" if synthqa_f1 is not None else "n/a"
             print(f"   synthqa_answerable_f1: {synthqa_note}{'  BEST' if is_best else ''}")
             print(f"   combined_score: {score:.3f}")
-            if synthqa_f1 is not None and synthqa_f1 > PUBLISHED_SYNTHQA_F1:
+            if synthqa_f1 is not None and synthqa_f1 >= PUBLISHED_SYNTHQA_F1:
                 print(
-                    f" HUB_CANDIDATE  synthqa_f1={synthqa_f1:.3f} beats published "
-                    f"{PUBLISHED_SYNTHQA_F1:.3f}; publish another HF revision"
+                    f" HUB_CANDIDATE  synthqa_f1={synthqa_f1:.3f} >= {PUBLISHED_SYNTHQA_F1:.3f}; "
+                    "publish named revision only if rewrite/reformat samples clearly improved"
                 )
-            self._write_fixed_samples(live, tokenizer, phase_name, global_step)
+            self._write_fixed_samples(live, tokenizer, phase_name, global_step, flat)
             append_eval_table(phase_name, global_step, flat, score, is_best)
             EVAL_JSONL.parent.mkdir(parents=True, exist_ok=True)
             with EVAL_JSONL.open("a", encoding="utf-8") as handle:
@@ -1702,9 +1846,6 @@ class CleanSftTrainer(TeapotTrainer):
         out: dict[str, float] = {}
         families = (
             ("squad_v2/validation", SQUAD_SPAN_EVAL, 0.0),
-            ("hotpot_qa/distractor/validation", HOTPOT_SPAN_EVAL, 0.0),
-            ("teapot-chat/train", TEAPOT_AGENT, 0.05),
-            ("ultrachat_200k/test_sft", ULTRACHAT_EVAL_CACHED, 0.0),
         )
         for prefix, src, holdout in families:
             pairs = self._pairs_for_eval(src, 24, holdout)
@@ -1715,7 +1856,9 @@ class CleanSftTrainer(TeapotTrainer):
             out[f"{prefix}/mean_pred_words"] = sum(words) / len(words)
         return out
 
-    def _write_fixed_samples(self, model, tokenizer, phase_name: str, step: int) -> None:
+    def _write_fixed_samples(
+        self, model, tokenizer, phase_name: str, step: int, flat: dict[str, float] | None = None
+    ) -> None:
         prompts = []
         for spec in FIXED_SAMPLES:
             if spec.get("kind") == "chat":
@@ -1735,6 +1878,7 @@ class CleanSftTrainer(TeapotTrainer):
                     )
                 )
         preds = _generate(model, tokenizer, prompts, 80, self.m_cfg.seq_len, self.device)
+        dumped = []
         SAMPLES_PATH.parent.mkdir(parents=True, exist_ok=True)
         with SAMPLES_PATH.open("a", encoding="utf-8") as handle:
             for spec, pred in zip(FIXED_SAMPLES, preds):
@@ -1746,8 +1890,10 @@ class CleanSftTrainer(TeapotTrainer):
                     "pred": pred,
                     "abstain": is_abstention(pred),
                 }
+                dumped.append(row)
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 print(f"   sample [{spec['name']}] gold={spec['gold'][:80]!r} pred={pred[:80]!r}")
+        append_rewrite_samples(phase_name, step, flat or {}, dumped)
 
     def _check_stop(self, phase_name: str, step: int, flat: dict[str, float]) -> None:
         history = getattr(self, "_val_history", [])
@@ -1871,18 +2017,14 @@ def build_config() -> TrainingConfig:
         eval_datasets=[
             DatasetSpec(source=SYNTHQA_EVAL, target_tokens=200_000),
             DatasetSpec(source=SQUAD_SPAN_EVAL, target_tokens=200_000),
-            DatasetSpec(source=HOTPOT_SPAN_EVAL, target_tokens=200_000),
-            DatasetSpec(source=TEAPOT_AGENT, target_tokens=200_000),
-            DatasetSpec(source=ULTRACHAT_EVAL_CACHED, target_tokens=200_000),
             DatasetSpec(source=SUMMARIZE_EVAL, target_tokens=200_000),
             DatasetSpec(source=REWRITE_EVAL, target_tokens=200_000),
             DatasetSpec(source=EXPLORE_EVAL, target_tokens=200_000),
-            DatasetSpec(source=fineweb_edu.train, target_tokens=1_000_000),
         ],
         lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_synthqa_lowlr_r1, freeze_embedder_synthqa_lowlr_r1],
+        before_batch=[set_reasoning_effort_rewrite_json_r1, freeze_embedder_rewrite_json_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
@@ -1917,12 +2059,11 @@ def build_config() -> TrainingConfig:
 
 def report_all_fit() -> int:
     stats = [
-        family_fit_stats(ULTRACHAT_FIT, "UltraChat", cap=200),
-        family_fit_stats(SUMMARIZE_FIT, "smol-summarize", cap=200),
         family_fit_stats(REWRITE_FIT, "smol-rewrite", cap=200),
-        family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=400),
-        family_fit_stats(SYNTHQA_AGENT_UNANS, "SynthQA-unans", cap=120),
-        family_fit_stats(TEAPOT_AGENT, "teapot-chat", cap=200),
+        family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=200),
+        family_fit_stats(EXPLORE_REFORMAT, "Explore-reformat", cap=120),
+        family_fit_stats(SYNTHQA_JSON, "SynthQA-json", cap=120),
+        family_fit_stats(SYNTHQA_REPLAY, "SynthQA-replay", cap=120),
     ]
     overflow = sum(item["overflow"] for item in stats)
     print(f" overflow_total={overflow} fit_skips={_FIT_SKIPS}")
