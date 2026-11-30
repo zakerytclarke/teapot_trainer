@@ -70,10 +70,12 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "format_synthqa_agent_answerable" in names
     assert "format_synthqa_agent_unanswerable" in names
     assert "format_synthqa_agent_contrastive" in names
-    assert "format_hardneg_squad" in names
+    assert "format_squad_contrastive" in names
     assert "format_hardneg_hotpot" in names
-    assert "format_squad_span_answerable" in names
-    assert "format_squad_span_unanswerable" in names
+    assert "format_squad_answerable" in names
+    assert "format_squad_unanswerable" in names
+    assert "format_hardneg_squad" not in names
+    assert "format_squad_span_answerable" not in names
     assert "format_hotpot_span" in names
     assert "format_teapot_fit" in names
     assert "format_ultrachat_fit" in names
@@ -360,3 +362,35 @@ def test_writing_refusal_and_copy_input():
     gold = "Despite facing multiple setbacks, our team worked diligently to complete the project by the deadline."
     assert is_copy_input(source, source, gold)
     assert not is_copy_input(gold, source, gold)
+
+
+def test_squad_uses_probe_rag_not_packed_hardneg():
+    """2191bc probe: gold-only RAG_SYSTEM, contrastive abstain keeps the gold paragraph."""
+    from teapottrainer.chat_formats import push_chat_format
+    from teapottrainer.formatting import RAG_SYSTEM, format_squad_answerable, format_squad_contrastive
+
+    push_chat_format("smollm")
+    names = [_fn(spec) for spec in clean.build_config().phases[0].datasets]
+    assert "format_squad_answerable" in names
+    assert "format_squad_unanswerable" in names
+    assert "format_squad_contrastive" in names
+    eval_names = [_fn(spec) for spec in clean.build_config().phases[0].eval_datasets]
+    assert "format_squad" in eval_names
+    row = {
+        "answers": {"text": ["speed"], "answer_start": [50]},
+        "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
+        "question": "NSF helped the network enhance what?",
+        "title": "NSFNET",
+    }
+    prompt, answer = format_squad_answerable(row)
+    assert answer == "speed"
+    assert RAG_SYSTEM in prompt
+    assert "shortest span" not in prompt
+    ctx = prompt.split("Context:\n", 1)[1].split("\n\nQuestion:", 1)[0]
+    assert ctx == row["context"]
+    pair = format_squad_contrastive(row)
+    assert pair is not None
+    c_prompt, c_answer = pair
+    assert c_answer == clean.ABSTAIN_TEXT
+    assert row["context"] in c_prompt
+    assert RAG_SYSTEM in c_prompt

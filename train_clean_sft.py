@@ -1,10 +1,11 @@
 """Clean 63B SFT from pretrain_63000018944tok (base, not _sft).
 
 Do not edit train.py. r=1 only. Peak lr 3e-4 (trainer already warms 2% and
-cosines to 10%). Agent-style answers for SynthQA / teapot-chat / hard-negatives
-/ summarize / rewrite. SQuAD and Hotpot keep span gold under a span system
-prompt. No tools, no SynthQA json in train. Every example fits in 2048.
-Shortfall from caps goes to UltraChat. Embedder frozen.
+cosines to 10%). Agent-style answers for SynthQA / teapot-chat / summarize /
+rewrite. SQuAD uses the 2191bc probe formatters (RAG_SYSTEM, gold-only context,
+contrastive abstain — not packed distractors or gold-removed hard-neg). Hotpot
+keeps packed span gold. No tools, no SynthQA json in train. Every example fits
+in 2048. Shortfall from caps goes to UltraChat. Embedder frozen.
 """
 
 from __future__ import annotations
@@ -27,6 +28,10 @@ from teapottrainer import (
     HOTPOT_VAL,
     ModelConfig,
     SQUAD_V2,
+    SQUAD_V2_ANSWERABLE,
+    SQUAD_V2_CONTRASTIVE,
+    SQUAD_V2_UNANSWERABLE,
+    SQUAD_V2_VAL,
     SMOLTALK_REWRITE,
     SMOLTALK_SUMMARIZE,
     SYNTHQA,
@@ -56,6 +61,7 @@ from teapottrainer.datasets import (
 from teapottrainer.evals import _generate, load_task_rows as _load_task_rows_orig, source_key
 from teapottrainer.formatting import (
     ABSTAIN_TEXT,
+    RAG_SYSTEM,
     _as_text,
     _hotpot_context,
     _rag_prompt,
@@ -635,14 +641,13 @@ SYNTHQA_AGENT_ANS = SYNTHQA.formatted(format_synthqa_agent_answerable, token_los
 SYNTHQA_AGENT_UNANS = SYNTHQA.formatted(format_synthqa_agent_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_AGENT_CONTRAST = SYNTHQA.formatted(format_synthqa_agent_contrastive, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_EVAL = SYNTHQA_TEST.formatted(format_synthqa_eval, token_loss_weight_fn=_SPAN_WEIGHT)
-SQUAD_SPAN_ANS = SQUAD_V2.formatted(format_squad_span_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
-SQUAD_SPAN_UNANS = SQUAD_V2.formatted(format_squad_span_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
-SQUAD_SPAN_EVAL = SQUAD_V2.model_copy(update={"split": "validation"}).formatted(
-    format_squad_span_eval, token_loss_weight_fn=_SPAN_WEIGHT
-)
+# 2191bc probe SQuAD: gold-only RAG_SYSTEM, not packed SPAN_SYSTEM / gold-removed hard-neg.
+SQUAD_SPAN_ANS = SQUAD_V2_ANSWERABLE
+SQUAD_SPAN_UNANS = SQUAD_V2_UNANSWERABLE
+SQUAD_SPAN_EVAL = SQUAD_V2_VAL
 HOTPOT_SPAN = HOTPOT.formatted(format_hotpot_span, token_loss_weight_fn=_SPAN_WEIGHT)
 HOTPOT_SPAN_EVAL = HOTPOT_VAL.formatted(format_hotpot_span_eval, token_loss_weight_fn=_SPAN_WEIGHT)
-HARDNEG_SQUAD = SQUAD_V2.formatted(format_hardneg_squad, token_loss_weight_fn=_SPAN_WEIGHT)
+HARDNEG_SQUAD = SQUAD_V2_CONTRASTIVE
 HARDNEG_HOTPOT = HOTPOT.formatted(format_hardneg_hotpot, token_loss_weight_fn=_SPAN_WEIGHT)
 TEAPOT_AGENT = teapot_chat.train.formatted(format_teapot_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_FIT = ULTRACHAT.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
@@ -659,11 +664,11 @@ REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# 60M restart: SQuAD false-refusal climbed 0.270→0.425→0.555, so a 3M unans
-# shift is too small. Abstain targets ~15% of QnA. Cut SQuAD unans and hard-neg
-# first; keep SynthQA unans (false-refusal milder). Freed tokens → SQuAD ans.
-# If SQuAD answerable_abstain is still rising at 40M of this run, cut again
-# immediately — do not ride.
+# SQuAD false-refusal rose after the 15% mix (fa6416 0.270 → 6ed669 0.430) while
+# SynthQA stayed flat. Packed ans labels were clean, but (1) train packed ~7
+# paragraphs vs gold-only eval, (2) 21% of gold-removed hard-neg still contained
+# the gold span with an abstain target, (3) SPAN_SYSTEM ≠ 2191bc RAG_SYSTEM.
+# Use the probe SQuAD formatters. Keep 15% QnA abstain token share.
 SYNTHQA_ANS_TOKENS = 20_000_000
 SYNTHQA_UNANS_TOKENS = 3_006_220
 SYNTHQA_CONTRAST_TOKENS = 1_000_000
@@ -813,7 +818,7 @@ def print_mix() -> None:
     print(
         f"  synthqa parts ans={SYNTHQA_ANS_TOKENS:,} unans={SYNTHQA_UNANS_TOKENS:,} "
         f"contrast={SYNTHQA_CONTRAST_TOKENS:,}; squad ans={SQUAD_ANS_TOKENS:,} unans={SQUAD_UNANS_TOKENS:,}; "
-        f"hardneg squad={HARDNEG_SQUAD_TOKENS:,} hotpot={HARDNEG_HOTPOT_TOKENS:,}"
+        f"squad contrast={HARDNEG_SQUAD_TOKENS:,} hardneg hotpot={HARDNEG_HOTPOT_TOKENS:,}"
     )
     abstain, qna, share = qna_abstain_share()
     print(f"  QnA abstain-targets {abstain:,} / {qna:,} = {100.0 * share:.1f}%")
@@ -877,7 +882,7 @@ FIXED_SAMPLES = (
     {
         "name": "squad_nsf_span",
         "kind": "rag",
-        "system": SPAN_SYSTEM,
+        "system": RAG_SYSTEM,
         "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
         "question": "NSF helped the network enhance what?",
         "gold": "speed",
@@ -885,7 +890,7 @@ FIXED_SAMPLES = (
     {
         "name": "squad_unans_emperor",
         "kind": "rag",
-        "system": SPAN_SYSTEM,
+        "system": RAG_SYSTEM,
         "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
         "question": "Who was the first emperor of China?",
         "gold": ABSTAIN_TEXT,
