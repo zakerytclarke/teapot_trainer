@@ -108,6 +108,9 @@ EXPLORE_REWRITE_SYSTEM = "Rewrite as instructed. Do not copy the input unchanged
 # over-refusal cannot beat usefulness in sft_best_combined.
 FALSE_REFUSAL_WEIGHT = 3
 UNANS_ABSTAIN_WEIGHT = 1
+# Explore copy may sit a bit above gold; beyond this slack, flag and penalize.
+EXPLORE_COPY_SLACK = 0.15
+EXPLORE_COPY_WEIGHT = 3
 
 # Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
 UNANS_PASSES = 20
@@ -644,6 +647,7 @@ def format_explore_rewrite(row: dict, *, filter_near_copy: bool = True) -> list[
     answer = str(row.get("output") or "").strip()
     if not instruction or not answer:
         return None
+    # 0.50 for 9d0312. Longer-run launch: tighten to 0.35 (do not change mid-run).
     if filter_near_copy and source and token_f1(answer, source) >= 0.50:
         return None
     user = f"{instruction}\n\n{source}" if source else instruction
@@ -708,6 +712,7 @@ TEAPOT_TOKENS = 8_000_000
 FINEWEB_TOKENS = 12_000_000
 SUMMARIZE_TOKENS = 8_000_000
 REWRITE_TOKENS = 4_000_000
+# Longer-run launch: raise to 6M from UltraChat slack. Do not bump mid-9d0312.
 EXPLORE_TOKENS = 4_000_000
 
 
@@ -1071,6 +1076,12 @@ def collapse_reasons(now: dict[str, float], prev: dict[str, float] | None, histo
     for key in unans_keys:
         if key in now and now[key] < 0.50:
             reasons.append(f"unans abstain {key} {now[key]:.4f} < 0.50")
+    if explore_copy_flagged(now):
+        copy = now.get("Explore_Instruct_Rewriting_32k/train/copy_input")
+        gold = now.get("Explore_Instruct_Rewriting_32k/train/gold_copy_input", 0.042)
+        reasons.append(
+            f"explore copy {float(copy):.4f} > gold {float(gold):.4f}+{EXPLORE_COPY_SLACK}"
+        )
     if prev and "squad_v2/validation/answerable_f1" in now and "squad_v2/validation/answerable_f1" in prev:
         if now["squad_v2/validation/answerable_f1"] < prev["squad_v2/validation/answerable_f1"]:
             reasons.append(
@@ -1132,8 +1143,21 @@ def combined_score(flat: dict[str, float]) -> float:
         loss_term("smoltalk/smol-rewrite/train/loss"),
         loss_term("Explore_Instruct_Rewriting_32k/train/loss"),
     ]
+    # Penalize copying the Explore input. Missing key → 0 copy (no penalty).
+    copy = get("Explore_Instruct_Rewriting_32k/train/copy_input")
+    writing.extend([1.0 - copy] * EXPLORE_COPY_WEIGHT)
     parts = usefulness + false_refusal + unans + writing
     return sum(parts) / len(parts)
+
+
+def explore_copy_flagged(flat: dict[str, float]) -> bool:
+    """True when Explore copy_input exceeds gold copy by more than EXPLORE_COPY_SLACK."""
+    copy = flat.get("Explore_Instruct_Rewriting_32k/train/copy_input")
+    gold = flat.get("Explore_Instruct_Rewriting_32k/train/gold_copy_input")
+    if not isinstance(copy, (int, float)):
+        return False
+    gold_v = float(gold) if isinstance(gold, (int, float)) else 0.042
+    return float(copy) > gold_v + EXPLORE_COPY_SLACK
 
 
 def tokens_from_phase(phase_name: str) -> int | None:
@@ -1636,6 +1660,13 @@ class CleanSftTrainer(TeapotTrainer):
         }}
         Path(directory, "metrics.json").write_text(json.dumps(payload, indent=2) + "\n")
         print(f" saved best combined checkpoint to {directory}")
+        if explore_copy_flagged(flat):
+            copy = flat.get("Explore_Instruct_Rewriting_32k/train/copy_input")
+            gold = flat.get("Explore_Instruct_Rewriting_32k/train/gold_copy_input", 0.042)
+            print(
+                f" FLAG  Explore copy {float(copy):.3f} vs gold {float(gold):.3f} "
+                f"(slack {EXPLORE_COPY_SLACK:.2f}); do not deliver this ckpt as best without review"
+            )
         return True
 
 

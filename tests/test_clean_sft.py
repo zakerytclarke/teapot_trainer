@@ -224,6 +224,11 @@ def test_collapse_reasons_false_refusal_and_f1_drop():
     low_unans["squad_v2/validation/answerable_f1"] = 0.50
     reasons = collapse_reasons(low_unans, now, [now])
     assert any("unans abstain" in row for row in reasons)
+    copy_now = dict(now)
+    copy_now["Explore_Instruct_Rewriting_32k/train/copy_input"] = 0.312
+    copy_now["Explore_Instruct_Rewriting_32k/train/gold_copy_input"] = 0.042
+    reasons = collapse_reasons(copy_now, None, [])
+    assert any("explore copy" in row for row in reasons)
 
 
 def test_combined_score_prefers_low_false_refusal():
@@ -284,6 +289,36 @@ def test_combined_score_penalizes_false_refusal_at_least_as_much_as_unans():
         "Explore_Instruct_Rewriting_32k/train/loss": 1.80534265935421,
     }
     assert clean.combined_score(ckpt_20m) > clean.combined_score(ckpt_40m)
+
+
+def test_combined_score_penalizes_explore_copy_and_flags_excess():
+    """120M copy 0.312 vs gold 0.042 must not silently beat a copy-safe 80M-like ckpt."""
+    low = {
+        "synthqa/test/answerable_f1_no_json": 0.44,
+        "synthqa/test/answerable_f1_summarization": 0.35,
+        "synthqa/test/answerable_abstain": 0.16,
+        "synthqa/test/unanswerable_abstain": 0.40,
+        "squad_v2/validation/answerable_f1": 0.57,
+        "squad_v2/validation/answerable_abstain": 0.14,
+        "squad_v2/validation/unanswerable_abstain": 0.35,
+        "hotpot_qa/distractor/validation/f1": 0.59,
+        "teapot-chat/train/chat_f1": 0.40,
+        "smoltalk/smol-summarize/train/rouge_l": 0.43,
+        "smoltalk/smol-summarize/train/loss": 0.81,
+        "smoltalk/smol-rewrite/train/rouge_l": 0.45,
+        "smoltalk/smol-rewrite/train/loss": 0.95,
+        "Explore_Instruct_Rewriting_32k/train/rouge_l": 0.26,
+        "Explore_Instruct_Rewriting_32k/train/loss": 1.62,
+        "Explore_Instruct_Rewriting_32k/train/copy_input": 0.062,
+        "Explore_Instruct_Rewriting_32k/train/gold_copy_input": 0.042,
+    }
+    high = dict(low)
+    high["squad_v2/validation/answerable_f1"] = 0.61
+    high["synthqa/test/answerable_f1_no_json"] = 0.47
+    high["Explore_Instruct_Rewriting_32k/train/copy_input"] = 0.312
+    assert not clean.explore_copy_flagged(low)
+    assert clean.explore_copy_flagged(high)
+    assert clean.combined_score(low) > clean.combined_score(high)
 
 
 def test_explore_filters_near_copy_gold_and_adds_system():
