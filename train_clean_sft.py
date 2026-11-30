@@ -1283,6 +1283,68 @@ FIXED_SAMPLES = (
         "gold": "1. Stonehenge is in Wiltshire.\n2. It was built between 3000 and 2000 BCE.\n3. Some stones weigh up to 25 tons.",
     },
     {
+        "name": "rewrite_casual_email",
+        "kind": "chat",
+        "system": GENERIC_ASSISTANT_SYSTEM,
+        "user": (
+            "Rewrite the following to be more formal:\n\n"
+            "hey sarah, just wanted to ping you that the Q3 budget deck isnt done yet. "
+            "gonna push the meeting to thursday. thx"
+        ),
+        "gold": (
+            "Sarah, the Q3 budget deck is not yet complete. "
+            "I am going to reschedule the meeting to Thursday."
+        ),
+    },
+    {
+        "name": "rewrite_rant",
+        "kind": "chat",
+        "system": GENERIC_ASSISTANT_SYSTEM,
+        "user": (
+            "Rewrite the following to be more professional:\n\n"
+            "this printer is a complete disaster and i have wasted three hours trying "
+            "to get one stupid page out of it"
+        ),
+        "gold": (
+            "The printer has been malfunctioning, and I have spent three hours "
+            "attempting to print a single page."
+        ),
+    },
+    {
+        "name": "rewrite_terse_notes",
+        "kind": "chat",
+        "system": GENERIC_ASSISTANT_SYSTEM,
+        "user": (
+            "Rewrite the following to be more formal:\n\n"
+            "mtg 3pm. need slides. jim still owes numbers."
+        ),
+        "gold": "The meeting is at 3 p.m. Slides are needed. Jim still owes the numbers.",
+    },
+    {
+        "name": "reformat_recipe_numbered",
+        "kind": "chat",
+        "system": GENERIC_ASSISTANT_SYSTEM,
+        "user": (
+            "Reformat the following as a numbered list:\n\n"
+            "Preheat the oven to 375. Mix flour and sugar. Bake for 20 minutes."
+        ),
+        "gold": "1. Preheat the oven to 375.\n2. Mix flour and sugar.\n3. Bake for 20 minutes.",
+    },
+    {
+        "name": "reformat_office_bullets",
+        "kind": "chat",
+        "system": GENERIC_ASSISTANT_SYSTEM,
+        "user": (
+            "Reformat the following as a bullet list:\n\n"
+            "Pay the vendor invoice. Ship the spare parts to Denver. Call the warehouse before noon."
+        ),
+        "gold": (
+            "- Pay the vendor invoice.\n"
+            "- Ship the spare parts to Denver.\n"
+            "- Call the warehouse before noon."
+        ),
+    },
+    {
         "name": "multiturn_kremlin",
         "kind": "chat",
         "user": (
@@ -1658,6 +1720,11 @@ def append_eval_table(phase_name: str, step: int, flat: dict[str, float], score:
 REWRITE_EVAL_NAMES = (
     "rewrite_formal",
     "rewrite_reformat_bullets",
+    "rewrite_casual_email",
+    "rewrite_rant",
+    "rewrite_terse_notes",
+    "reformat_recipe_numbered",
+    "reformat_office_bullets",
     "summarize_nsf",
     "squad_nsf_span",
     "synthqa_unans_irishman",

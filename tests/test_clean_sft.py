@@ -145,6 +145,11 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "rewrite_formal" in sample_names
     assert "explore_rewrite_professional" in sample_names
     assert "rewrite_reformat_bullets" in sample_names
+    assert "rewrite_casual_email" in sample_names
+    assert "rewrite_rant" in sample_names
+    assert "rewrite_terse_notes" in sample_names
+    assert "reformat_recipe_numbered" in sample_names
+    assert "reformat_office_bullets" in sample_names
     assert "multiturn_kremlin" in sample_names
     assert "json_sale_year" in sample_names
     assert CleanSftTrainer is not None
@@ -615,6 +620,20 @@ def test_writing_holdout_prompts_are_not_abstain_system():
     assert "re-writing" in rewrite_sample["system"]
     assert AGENT_SYSTEM not in rewrite_sample["system"]
     assert "Rewrite the following to be more formal" in rewrite_sample["user"]
+    extras = [
+        "rewrite_casual_email",
+        "rewrite_rant",
+        "rewrite_terse_notes",
+        "reformat_recipe_numbered",
+        "reformat_office_bullets",
+    ]
+    for name in extras:
+        spec = next(row for row in clean.FIXED_SAMPLES if row["name"] == name)
+        assert spec.get("system") == GENERIC_ASSISTANT_SYSTEM
+        assert AGENT_SYSTEM not in spec["system"]
+        assert spec["user"].startswith("Rewrite the following") or spec["user"].startswith("Reformat the following")
+        body = spec["user"].split("\n\n", 1)[-1]
+        assert "?" not in body
 
 
 def test_writing_refusal_and_copy_input():
