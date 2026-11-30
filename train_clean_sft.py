@@ -71,7 +71,7 @@ from teapottrainer.formatting import (
     render_prompt,
 )
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
-from teapottrainer.trainer import _unwrap
+from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
 INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
 TOKEN_BUDGET = 300_000_000
@@ -949,7 +949,10 @@ FIXED_SAMPLES = (
         "name": "rewrite_formal",
         "kind": "chat",
         "system": "You're an AI assistant for text re-writing. Rewrite the input text to make it more formal while maintaining its main points.",
-        "user": "hey can u tell me when stonehenge was built thanks",
+        "user": (
+            "Rewrite the following to be more formal.\n\n"
+            "hey can u tell me when stonehenge was built thanks"
+        ),
         "gold": "Could you tell me when Stonehenge was built?",
     },
     {
@@ -1157,6 +1160,57 @@ def explore_copy_flagged(flat: dict[str, float]) -> bool:
         return False
     gold_v = float(gold) if isinstance(gold, (int, float)) else 0.042
     return float(copy) > gold_v + EXPLORE_COPY_SLACK
+
+
+_MIX_MEAN_LEN: list[float] | None = None
+_MIX_MEAN_N: list[int] | None = None
+
+
+def reset_mixture_length_stats(n: int | None = None) -> None:
+    global _MIX_MEAN_LEN, _MIX_MEAN_N
+    if n is None:
+        _MIX_MEAN_LEN = None
+        _MIX_MEAN_N = None
+        return
+    _MIX_MEAN_LEN = [256.0] * n
+    _MIX_MEAN_N = [0] * n
+
+
+def take_mixture_sample_token_rate(weights, budgets, produced, retired, take):
+    """Keep the token mix proportional until the end.
+
+    Stock take_mixture_sample weights by the *initial* token budget but
+    advances by sequence length, so short sources linger after long ones
+    retire. 9d0312 lost UltraChat at ~159M of 200M; the last 20M was ~47%
+    SQuAD-ans + Explore and SQuAD F1 collapsed 0.684 → 0.451. Drawing
+    proportional to remaining_tokens / running_mean_length keeps fill
+    rates matched, so UltraChat/FineWeb stay in the tail.
+    """
+    global _MIX_MEAN_LEN, _MIX_MEAN_N
+    n_src = len(weights)
+    if _MIX_MEAN_LEN is None or len(_MIX_MEAN_LEN) != n_src:
+        reset_mixture_length_stats(n_src)
+    alive = [index for index in range(n_src) if not retired[index] and produced[index] < budgets[index]]
+    if not alive:
+        return None
+    draw_w = [
+        max(int(budgets[i]) - int(produced[i]), 1) / max(_MIX_MEAN_LEN[i], 1.0)
+        for i in alive
+    ]
+    index = random.choices(alive, weights=draw_w, k=1)[0]
+    sample = take(index)
+    if sample is None:
+        retired[index] = True
+        return "retired"
+    length = len(sample["input_ids"])
+    produced[index] += length
+    seen = _MIX_MEAN_N[index]
+    _MIX_MEAN_LEN[index] = length if seen == 0 else (_MIX_MEAN_LEN[index] * seen + length) / (seen + 1)
+    _MIX_MEAN_N[index] = seen + 1
+    return index, sample
+
+
+trainer_mod.take_mixture_sample = take_mixture_sample_token_rate
 
 
 def tokens_from_phase(phase_name: str) -> int | None:
@@ -1815,6 +1869,7 @@ def main():
     overflow = report_all_fit()
     if overflow:
         print(f" WARNING overflow={overflow} (expected 0)")
+    reset_mixture_length_stats()
     config = build_config()
     trainer = CleanSftTrainer(config=config)
     trainer.eval_example_cap = 400

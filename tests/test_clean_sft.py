@@ -321,6 +321,41 @@ def test_combined_score_penalizes_explore_copy_and_flags_excess():
     assert clean.combined_score(low) > clean.combined_score(high)
 
 
+def test_mixture_keeps_long_sources_in_the_tail():
+    """Stock weights-by-budget lets a 100-tok source retire; token-rate keeps it in the tail."""
+    import random
+
+    def run(sampler, seq_lens):
+        random.seed(0)
+        clean.reset_mixture_length_stats(2)
+        budgets = [1000, 1000]
+        produced = [0, 0]
+        retired = [False, False]
+        tail = [0, 0]
+        total = 0
+
+        def take(index):
+            return {"input_ids": [0] * seq_lens[index]}
+
+        while True:
+            drawn = sampler([1.0, 1.0], budgets, produced, retired, take)
+            if drawn is None:
+                break
+            if drawn == "retired":
+                continue
+            index, sample = drawn
+            total += len(sample["input_ids"])
+            if total >= 1600:
+                tail[index] += len(sample["input_ids"])
+        return tail, produced
+
+    stock_tail, _ = run(clean._take_mixture_sample_orig, [100, 10])
+    rate_tail, _ = run(clean.take_mixture_sample_token_rate, [100, 10])
+    assert stock_tail[0] == 0, stock_tail
+    assert rate_tail[0] > 0, rate_tail
+    assert clean.trainer_mod.take_mixture_sample is clean.take_mixture_sample_token_rate
+
+
 def test_explore_filters_near_copy_gold_and_adds_system():
     near = {
         "instruction": "Rewrite this sentence.",
@@ -396,6 +431,7 @@ def test_writing_holdout_prompts_are_not_abstain_system():
     assert rewrite_sample.get("system")
     assert "re-writing" in rewrite_sample["system"]
     assert AGENT_SYSTEM not in rewrite_sample["system"]
+    assert "Rewrite the following to be more formal" in rewrite_sample["user"]
 
 
 def test_writing_refusal_and_copy_input():
