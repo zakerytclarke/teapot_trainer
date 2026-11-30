@@ -6,9 +6,9 @@ cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONUNBUFFERED=1
 unset TORCH_COMPILE
-LOG=logs/clean_sft_synthqa.log
-TRAIN_PID_FILE=logs/clean_sft_synthqa.pid
-WATCHDOG_PID_FILE=logs/clean_sft_synthqa.watchdog.pid
+LOG=logs/clean_sft_noleak.log
+TRAIN_PID_FILE=logs/clean_sft_noleak.pid
+WATCHDOG_PID_FILE=logs/clean_sft_noleak.watchdog.pid
 PYTHON=/home/zclarke/ml_env/bin/python3
 mkdir -p logs
 echo $$ > "$WATCHDOG_PID_FILE"

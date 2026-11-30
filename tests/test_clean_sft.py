@@ -33,6 +33,7 @@ from train_clean_sft import (
     freeze_embedder_extend_lowlr_r1,
     freeze_embedder_qna_dense_r1,
     freeze_embedder_synthqa_style_r1,
+    freeze_embedder_synthqa_noleak_r1,
     is_copy_input,
     is_writing_refusal,
     qna_abstain_share,
@@ -40,6 +41,7 @@ from train_clean_sft import (
     set_reasoning_effort_extend_lowlr_r1,
     set_reasoning_effort_qna_dense_r1,
     set_reasoning_effort_synthqa_style_r1,
+    set_reasoning_effort_synthqa_noleak_r1,
 )
 
 
@@ -69,8 +71,8 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert phase.lr == 5e-5
     assert phase.checkpoint.every_tokens == 10_000_000
     assert phase.compile is False
-    assert phase.before_batch[0] is set_reasoning_effort_synthqa_style_r1
-    assert phase.before_batch[1] is freeze_embedder_synthqa_style_r1
+    assert phase.before_batch[0] is set_reasoning_effort_synthqa_noleak_r1
+    assert phase.before_batch[1] is freeze_embedder_synthqa_noleak_r1
     assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
 
     names = [_fn(spec) for spec in phase.datasets]
@@ -152,14 +154,33 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
 
 
 def test_json_rows_dropped_from_synthqa_train():
+    """Kept name; json is now trained. Apology golds must not sit in answerable."""
+    from train_clean_sft import format_synthqa_agent_unanswerable
+
     clean._SQUAD_ALL = []
     clean._SQUAD_BY_TITLE = {}
     clean._SYNTHQA_PASSAGES = []
-    assert format_synthqa_agent_answerable({"type": "json", "context": "c", "question": "q", "answer": "a"}) is None
+    json_row = {
+        "type": "json",
+        "context": "The Kremlin is in Moscow.",
+        "question": "output json",
+        "answer": '{"city": "Moscow"}',
+    }
+    json_kept = format_synthqa_agent_answerable(json_row)
+    assert json_kept is None or json_kept[1] == '{"city": "Moscow"}'
     kept = format_synthqa_agent_answerable(
         {"type": "qa", "context": "The Kremlin is in Moscow.", "question": "Where is the Kremlin?", "answer": "Moscow."}
     )
     assert kept is None or kept[1] == "Moscow."
+    apology = {
+        "type": "extraction",
+        "context": "The Kremlin is in Moscow.",
+        "question": "What is the user's favorite color?",
+        "answer": "Sorry, I am unable to answer this.",
+    }
+    assert format_synthqa_agent_answerable(apology) is None
+    unans = format_synthqa_agent_unanswerable(apology)
+    assert unans is None or unans[1] == clean.ABSTAIN_TEXT
 
 
 def test_explore_rewrite_formatter_fits():
@@ -215,6 +236,8 @@ def test_r1_hook_always_sets_one():
     set_reasoning_effort_qna_dense_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
     set_reasoning_effort_synthqa_style_r1(probe, "sft")
+    assert probe.config.reasoning_effort == 1
+    set_reasoning_effort_synthqa_noleak_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
 
 

@@ -6,7 +6,8 @@ toward 0.05; keep enough unans for ~0.3+ unanswerable abstain. Upweight
 SynthQA answerable and teapot-chat. Keep writing/UltraChat so rewrite and
 summarize do not regress. Best checkpoint is SynthQA answerable F1 first,
 with copy FLAG, writing abstain, and SQuAD F1 ~0.62 as hard gates. SQuAD
-uses the 2191bc probe formatters. No tools, no SynthQA json in train.
+uses the 2191bc probe formatters. No tools. SynthQA json is trained (eval
+scores it); apology/unable-to-answer golds are unans, not answerable.
 Every example fits in 2048. Shortfall from caps goes to UltraChat. Embedder
 frozen.
 """
@@ -174,6 +175,23 @@ def set_reasoning_effort_synthqa_style_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_synthqa_style_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_synthqa_noleak_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume 557780."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_synthqa_noleak_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -449,14 +467,14 @@ def _pack_fit(
 
 
 def format_synthqa_agent(row: dict) -> tuple[str, str] | None:
-    if row.get("type") == "json":
-        return None
     context = _as_text(row.get("context"))
     question = _as_text(row.get("question"))
     if not context or not question:
         return None
     answer = _as_text(row.get("answer"))
-    if row.get("type") == "unanswerable" or not answer:
+    # Extraction/qa rows often carry "Sorry, I am unable to answer this." — that
+    # is unans, not a span. Train the canonical abstain sentence.
+    if row.get("type") == "unanswerable" or not answer or is_abstention(answer):
         answer = ABSTAIN_TEXT
     extra = [p for p in _synthqa_passages() if p != context][:3]
     return _pack_fit(
@@ -471,21 +489,23 @@ def format_synthqa_agent(row: dict) -> tuple[str, str] | None:
 
 
 def format_synthqa_agent_answerable(row: dict) -> tuple[str, str] | None:
-    if row.get("type") in {"unanswerable", "json"} or not _as_text(row.get("answer")):
+    answer = _as_text(row.get("answer"))
+    if row.get("type") == "unanswerable" or not answer or is_abstention(answer):
         return None
     return format_synthqa_agent(row)
 
 
 def format_synthqa_agent_unanswerable(row: dict) -> tuple[str, str] | None:
-    if row.get("type") == "json":
-        return None
-    if row.get("type") != "unanswerable" and _as_text(row.get("answer")):
+    answer = _as_text(row.get("answer"))
+    if row.get("type") != "unanswerable" and answer and not is_abstention(answer):
         return None
     return format_synthqa_agent(row)
 
 
 def format_synthqa_agent_contrastive(row: dict) -> tuple[str, str] | None:
     if row.get("type") in {"unanswerable", "json"} or not _as_text(row.get("answer")):
+        return None
+    if is_abstention(_as_text(row.get("answer"))):
         return None
     context = _as_text(row.get("context"))
     question = contrastive_question(context, _as_text(row.get("answer")))
@@ -1850,7 +1870,7 @@ def build_config() -> TrainingConfig:
         lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_synthqa_style_r1, freeze_embedder_synthqa_style_r1],
+        before_batch=[set_reasoning_effort_synthqa_noleak_r1, freeze_embedder_synthqa_noleak_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
