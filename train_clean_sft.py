@@ -1,11 +1,14 @@
-"""Clean 63B SFT low-LR extend from a5c415 180M best (sft_best_combined).
+"""Clean 63B SFT SynthQA-style continuation from c38200 40M best.
 
 Do not edit train.py. r=1 only. Peak lr 5e-5 (short 2% warmup, cosine to 10%
-of peak) — not a 3e-4 restart, which dipped SQuAD when a5c415 left e788a3.
-Same QnA-dense mix scaled to 80M. Agent-style answers for SynthQA / teapot-chat
-/ summarize / rewrite. SQuAD uses the 2191bc probe formatters. Hotpot keeps
-packed span gold. No tools, no SynthQA json in train. Every example fits in
-2048. Shortfall from caps goes to UltraChat. Embedder frozen.
+of peak). Sharply cut SynthQA unans/abstain so answerable abstain can fall
+toward 0.05; keep enough unans for ~0.3+ unanswerable abstain. Upweight
+SynthQA answerable and teapot-chat. Keep writing/UltraChat so rewrite and
+summarize do not regress. Best checkpoint is SynthQA answerable F1 first,
+with copy FLAG, writing abstain, and SQuAD F1 ~0.62 as hard gates. SQuAD
+uses the 2191bc probe formatters. No tools, no SynthQA json in train.
+Every example fits in 2048. Shortfall from caps goes to UltraChat. Embedder
+frozen.
 """
 
 from __future__ import annotations
@@ -73,12 +76,15 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-# a5c415 200M combined 0.679 dipped vs 180M 0.683. Continue from that best at
-# low LR (ending a5c415 lr was 3.0e-5). Do not deliver the 200M dip.
-INIT_FROM = "runs/teapot-SmolLM2-135M-a5c415/checkpoints/sft_best_combined"
+# c38200 80M combined 0.691 dipped vs 40M 0.693. Continue from that best at
+# 5e-5. Select sft_best_combined by SynthQA answerable F1, not combined.
+# Seed so a worse SynthQA F1 cannot overwrite the 40M checkpoint.
+INIT_FROM = "runs/teapot-SmolLM2-135M-c38200/checkpoints/sft_best_combined"
 TOKEN_BUDGET = 80_000_000
 PEAK_LR = 5e-5
-PRIOR_BEST_COMBINED = 0.682999  # a5c415 180M; do not save a worse sft_best_combined
+PRIOR_BEST_SYNTHQA_F1 = 0.3339069733430955  # c38200 40M; do not save a worse SynthQA F1
+SQUAD_F1_FLOOR = 0.62
+PUBLISHED_SYNTHQA_F1 = 0.387
 SEQ_LEN = 2048
 COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
 SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
@@ -88,7 +94,7 @@ HOLDOUT_DIR = Path("logs/eval_holdouts")
 EVAL_TABLE_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
 )
-EVAL_EVERY_TOKENS = 20_000_000  # 25% of 80M; leave time for samples before 8:00 AM ET
+EVAL_EVERY_TOKENS = 10_000_000  # 12.5% of 80M; harvest SynthQA F1 every 10–20M
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
@@ -117,9 +123,9 @@ EXPLORE_COPY_SLACK = 0.15
 EXPLORE_COPY_WEIGHT = 3
 EXPLORE_NEAR_COPY_F1 = 0.35
 
-# Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
+# Caps so nothing retires mid-run (restart wall is 41). Unans is tiny this run.
 UNANS_PASSES = 20
-TEAPOT_PASSES = 25  # 8M target would be ~29; cut to 25, slack to UltraChat.
+TEAPOT_PASSES = 40  # 8M teapot-chat; epoch ~254k so 40 passes covers the cap.
 
 _SQUAD_BY_TITLE: dict[str, list[str]] | None = None
 _SQUAD_ALL: list[str] | None = None
@@ -151,6 +157,23 @@ def set_reasoning_effort_extend_lowlr_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_extend_lowlr_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_synthqa_style_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume c38200."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_synthqa_style_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -715,25 +738,21 @@ REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# SQuAD false-refusal rose after the 15% mix (fa6416 0.270 → 6ed669 0.430) while
-# SynthQA stayed flat. Packed ans labels were clean, but (1) train packed ~7
-# paragraphs vs gold-only eval, (2) 21% of gold-removed hard-neg still contained
-# the gold span with an abstain target, (3) SPAN_SYSTEM ≠ 2191bc RAG_SYSTEM.
-# Probe SQuAD formatters. Mild abstain cut (~13%) plus +8M SynthQA ans and
-# +3M Hotpot vs e788a3/9d0312, paid for by UltraChat. False-refusal at 80M
-# was 0.38 because the 300M mix was 62.5% chat, not because unans was 15%.
-# Same density as a5c415 200M, scaled 80/200.
-SYNTHQA_ANS_TOKENS = 11_200_000
-SYNTHQA_UNANS_TOKENS = 1_202_488
-SYNTHQA_CONTRAST_TOKENS = 400_000
-HARDNEG_SQUAD_TOKENS = 400_000
-HARDNEG_HOTPOT_TOKENS = 400_000
+# c38200 40M SynthQA F1 0.334 is a false-refusal wash (ans abstain 0.259 vs
+# probe 0.015). Cut SynthQA unans/contrast/hard-neg sharply; keep a thin SQuAD
+# unans floor so unans abstain can stay ~0.3+. Pay for +SynthQA ans and
+# +teapot-chat from FineWeb/Hotpot/SQuAD unans, not from writing/UltraChat.
+SYNTHQA_ANS_TOKENS = 16_000_000
+SYNTHQA_UNANS_TOKENS = 400_000
+SYNTHQA_CONTRAST_TOKENS = 100_000
+HARDNEG_SQUAD_TOKENS = 100_000
+HARDNEG_HOTPOT_TOKENS = 100_000
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
-SQUAD_ANS_TOKENS = 11_040_000
-SQUAD_UNANS_TOKENS = 2_160_000
-HOTPOT_TOKENS = 8_000_000
-TEAPOT_TOKENS = 3_200_000
-FINEWEB_TOKENS = 4_800_000
+SQUAD_ANS_TOKENS = 10_400_000
+SQUAD_UNANS_TOKENS = 800_000
+HOTPOT_TOKENS = 6_000_000
+TEAPOT_TOKENS = 8_000_000
+FINEWEB_TOKENS = 2_000_000
 SUMMARIZE_TOKENS = 3_200_000
 REWRITE_TOKENS = 1_600_000
 EXPLORE_TOKENS = 2_400_000
@@ -831,9 +850,9 @@ def qna_abstain_share() -> tuple[int, int, float]:
 def lock_mix(tokenizer) -> None:
     """Cap small families so they cannot retire. Slack to UltraChat.
 
-    Do not reset SynthQA ans back to a 2:1 family split — that plus 16M hard-neg
-    put abstain targets at ~38% of QnA and washed the 20M checkpoint. Keep
-    SynthQA unans; ans/Hotpot bumps drop abstain share to ~13% of QnA.
+    Do not reset SynthQA ans back to a 2:1 family split. This continuation
+    keeps SynthQA unans tiny (false-refusal is the gap vs published 0.387)
+    and lets teapot-chat rise to 8M. Slack still goes to UltraChat.
     """
     global SYNTHQA_UNANS_TOKENS, HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
 
@@ -1187,6 +1206,49 @@ def explore_copy_flagged(flat: dict[str, float]) -> bool:
     return float(copy) > gold_v + EXPLORE_COPY_SLACK
 
 
+WRITING_ABSTAIN_KEYS = (
+    "smoltalk/smol-summarize/train/writing_abstain",
+    "smoltalk/smol-rewrite/train/writing_abstain",
+    "Explore_Instruct_Rewriting_32k/train/writing_abstain",
+)
+
+
+def writing_abstain_flagged(flat: dict[str, float]) -> bool:
+    """True when any writing family abstains (hard gate; 40M was 0.000)."""
+    for key in WRITING_ABSTAIN_KEYS:
+        value = flat.get(key)
+        if isinstance(value, (int, float)) and float(value) > 0.0:
+            return True
+    return False
+
+
+def squad_below_floor(flat: dict[str, float], floor: float = SQUAD_F1_FLOOR) -> bool:
+    f1 = flat.get("squad_v2/validation/answerable_f1")
+    if not isinstance(f1, (int, float)):
+        return True
+    return float(f1) < floor
+
+
+def synthqa_answerable_f1(flat: dict[str, float]) -> float | None:
+    value = flat.get("synthqa/test/answerable_f1")
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def best_checkpoint_allowed(flat: dict[str, float]) -> tuple[bool, str]:
+    """Hard gates before SynthQA-F1 best selection. Copy FLAG and writing abstain still veto."""
+    if explore_copy_flagged(flat):
+        return False, "explore copy FLAG"
+    if writing_abstain_flagged(flat):
+        return False, "writing abstain > 0"
+    if squad_below_floor(flat):
+        return False, f"SQuAD F1 below {SQUAD_F1_FLOOR:.2f}"
+    if synthqa_answerable_f1(flat) is None:
+        return False, "missing SynthQA answerable F1"
+    return True, "ok"
+
+
 _MIX_MEAN_LEN: list[float] | None = None
 _MIX_MEAN_N: list[int] | None = None
 
@@ -1296,7 +1358,8 @@ def append_eval_table(phase_name: str, step: int, flat: dict[str, float], score:
             cell("smoltalk/smol-rewrite/train/mean_pred_words", 1),
         ]
     )
-    notes = f"combined={score:.3f}" + (" **best**" if is_best else "")
+    synthqa_f1 = cell("synthqa/test/answerable_f1")
+    notes = f"synthqa_f1={synthqa_f1} combined={score:.3f}" + (" **best**" if is_best else "")
     row = (
         f"| {tokens} | {now} | {cell('synthqa/test/answerable_f1_no_json')} | "
         f"{cell('synthqa/test/answerable_f1_summarization')} | {cell('squad_v2/validation/answerable_f1')} | "
@@ -1326,7 +1389,7 @@ def append_eval_table(phase_name: str, step: int, flat: dict[str, float], score:
 
 
 class CleanSftTrainer(TeapotTrainer):
-    """r=1 eval every 20M with per-type SynthQA F1, writing metrics, and plan stop rules."""
+    """r=1 eval every 10M with SynthQA-F1 best selection, writing metrics, and plan stop rules."""
 
     def _pack_supervised_batch(self, model, batch, tokenizer):
         return batch, []
@@ -1375,8 +1438,16 @@ class CleanSftTrainer(TeapotTrainer):
                     print(f"   {key}: {value:.3f}")
             score = combined_score(flat)
             flat["combined_score"] = score
+            synthqa_f1 = synthqa_answerable_f1(flat)
             is_best = self._maybe_save_best_combined(live, tokenizer, phase_name, global_step, flat, score)
-            print(f"   combined_score: {score:.3f}{'  BEST' if is_best else ''}")
+            synthqa_note = f"{synthqa_f1:.3f}" if synthqa_f1 is not None else "n/a"
+            print(f"   synthqa_answerable_f1: {synthqa_note}{'  BEST' if is_best else ''}")
+            print(f"   combined_score: {score:.3f}")
+            if synthqa_f1 is not None and synthqa_f1 > PUBLISHED_SYNTHQA_F1:
+                print(
+                    f" HUB_CANDIDATE  synthqa_f1={synthqa_f1:.3f} beats published "
+                    f"{PUBLISHED_SYNTHQA_F1:.3f}; publish another HF revision"
+                )
             self._write_fixed_samples(live, tokenizer, phase_name, global_step)
             append_eval_table(phase_name, global_step, flat, score, is_best)
             EVAL_JSONL.parent.mkdir(parents=True, exist_ok=True)
@@ -1726,18 +1797,29 @@ class CleanSftTrainer(TeapotTrainer):
             print(f" VAL_WARN  overnight keep-best; not stopping  {'; '.join(reasons)}")
 
     def _maybe_save_best_combined(self, model, tokenizer, phase_name: str, step: int, flat: dict, score: float) -> bool:
-        best = getattr(self, "_best_combined_score", None)
-        if best is not None and score < best:
+        allowed, reason = best_checkpoint_allowed(flat)
+        if not allowed:
+            print(f" skip sft_best_combined: {reason}")
             return False
+        synthqa_f1 = synthqa_answerable_f1(flat)
+        assert synthqa_f1 is not None
+        best = getattr(self, "_best_synthqa_f1", None)
+        if best is not None and synthqa_f1 < best:
+            return False
+        self._best_synthqa_f1 = synthqa_f1
         self._best_combined_score = score
         directory = str(Path(self.output_dir) / "checkpoints" / "sft_best_combined")
         self._save_chat = True
         self._save_weights(model, tokenizer, directory)
-        payload = {"phase": phase_name, "step": step, "combined_score": score, "metrics": {
-            key: value for key, value in flat.items() if isinstance(value, (int, float))
-        }}
+        payload = {
+            "phase": phase_name,
+            "step": step,
+            "synthqa_answerable_f1": synthqa_f1,
+            "combined_score": score,
+            "metrics": {key: value for key, value in flat.items() if isinstance(value, (int, float))},
+        }
         Path(directory, "metrics.json").write_text(json.dumps(payload, indent=2) + "\n")
-        print(f" saved best combined checkpoint to {directory}")
+        print(f" saved best SynthQA-F1 checkpoint ({synthqa_f1:.3f}) to {directory}")
         if explore_copy_flagged(flat):
             copy = flat.get("Explore_Instruct_Rewriting_32k/train/copy_input")
             gold = flat.get("Explore_Instruct_Rewriting_32k/train/gold_copy_input", 0.042)
@@ -1768,7 +1850,7 @@ def build_config() -> TrainingConfig:
         lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_extend_lowlr_r1, freeze_embedder_extend_lowlr_r1],
+        before_batch=[set_reasoning_effort_synthqa_style_r1, freeze_embedder_synthqa_style_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
@@ -1899,7 +1981,7 @@ def main():
     trainer = CleanSftTrainer(config=config)
     trainer.eval_example_cap = 400
     trainer.lm_eval_batches = 48
-    trainer._best_combined_score = PRIOR_BEST_COMBINED
+    trainer._best_synthqa_f1 = PRIOR_BEST_SYNTHQA_F1
     trainer.train(fresh=True)
 
 

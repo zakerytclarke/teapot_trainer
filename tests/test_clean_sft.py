@@ -32,12 +32,14 @@ from train_clean_sft import (
     format_ultrachat_fit,
     freeze_embedder_extend_lowlr_r1,
     freeze_embedder_qna_dense_r1,
+    freeze_embedder_synthqa_style_r1,
     is_copy_input,
     is_writing_refusal,
     qna_abstain_share,
     rouge_l_f1,
     set_reasoning_effort_extend_lowlr_r1,
     set_reasoning_effort_qna_dense_r1,
+    set_reasoning_effort_synthqa_style_r1,
 )
 
 
@@ -49,8 +51,9 @@ def _fn(spec):
 def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     config = build_config()
     assert config.init_from == INIT_FROM
-    assert "a5c415" in config.init_from
+    assert "c38200" in config.init_from
     assert "sft_best_combined" in config.init_from
+    assert "a5c415" not in config.init_from
     assert "9d0312" not in config.init_from
     assert not config.init_from.endswith("_sft")
     assert "dcbbef" not in config.init_from
@@ -59,15 +62,15 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert config.compile is False
     assert config.lr == clean.PEAK_LR == 5e-5
     assert config.chat_format == "smollm"
-    assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 20_000_000
+    assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 10_000_000
 
     phase = config.phases[0]
     assert phase.token_budget == TOKEN_BUDGET == 80_000_000
     assert phase.lr == 5e-5
-    assert phase.checkpoint.every_tokens == 20_000_000
+    assert phase.checkpoint.every_tokens == 10_000_000
     assert phase.compile is False
-    assert phase.before_batch[0] is set_reasoning_effort_extend_lowlr_r1
-    assert phase.before_batch[1] is freeze_embedder_extend_lowlr_r1
+    assert phase.before_batch[0] is set_reasoning_effort_synthqa_style_r1
+    assert phase.before_batch[1] is freeze_embedder_synthqa_style_r1
     assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
 
     names = [_fn(spec) for spec in phase.datasets]
@@ -95,11 +98,12 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
 
     assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
-    assert SYNTHQA_ANS_TOKENS == 11_200_000
-    assert SYNTHQA_CONTRAST_TOKENS == 400_000
-    assert SQUAD_UNANS_TOKENS == 2_160_000
-    assert SQUAD_ANS_TOKENS == 11_040_000
-    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 13_200_000
+    assert SYNTHQA_ANS_TOKENS == 16_000_000
+    assert SYNTHQA_UNANS_TOKENS == 400_000
+    assert SYNTHQA_CONTRAST_TOKENS == 100_000
+    assert SQUAD_UNANS_TOKENS == 800_000
+    assert SQUAD_ANS_TOKENS == 10_400_000
+    assert SQUAD_ANS_TOKENS + SQUAD_UNANS_TOKENS == 11_200_000
     assert ULTRACHAT_TOKENS == TOKEN_BUDGET - (
         SYNTHQA_ANS_TOKENS
         + SYNTHQA_UNANS_TOKENS
@@ -117,12 +121,15 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert SUMMARIZE_TOKENS == 3_200_000
     assert REWRITE_TOKENS == 1_600_000
     assert EXPLORE_TOKENS == 2_400_000
-    assert FINEWEB_TOKENS == 4_800_000
-    assert HOTPOT_TOKENS == 8_000_000
-    assert HARDNEG_TOKENS == 800_000
-    assert TEAPOT_TOKENS <= 3_200_000
+    assert FINEWEB_TOKENS == 2_000_000
+    assert HOTPOT_TOKENS == 6_000_000
+    assert HARDNEG_TOKENS == 200_000
+    assert TEAPOT_TOKENS == 8_000_000
     abstain, qna, share = qna_abstain_share()
-    assert 0.12 <= share <= 0.16
+    assert 0.03 <= share <= 0.08
+    assert ULTRACHAT_TOKENS >= 28_000_000
+    assert clean.PRIOR_BEST_SYNTHQA_F1 > 0.33
+    assert clean.SQUAD_F1_FLOOR == 0.62
     eval_roles = {spec.source.role for spec in phase.eval_datasets}
     assert "eval_cached" in eval_roles
 
@@ -206,6 +213,8 @@ def test_r1_hook_always_sets_one():
     set_reasoning_effort_extend_lowlr_r1(probe, "pretrain")
     assert probe.config.reasoning_effort == 1
     set_reasoning_effort_qna_dense_r1(probe, "sft")
+    assert probe.config.reasoning_effort == 1
+    set_reasoning_effort_synthqa_style_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
 
 
@@ -325,6 +334,35 @@ def test_combined_score_penalizes_explore_copy_and_flags_excess():
     assert not clean.explore_copy_flagged(low)
     assert clean.explore_copy_flagged(high)
     assert clean.combined_score(low) > clean.combined_score(high)
+
+
+def test_best_checkpoint_selects_synthqa_f1_with_hard_gates():
+    good = {
+        "synthqa/test/answerable_f1": 0.40,
+        "squad_v2/validation/answerable_f1": 0.65,
+        "smoltalk/smol-summarize/train/writing_abstain": 0.0,
+        "smoltalk/smol-rewrite/train/writing_abstain": 0.0,
+        "Explore_Instruct_Rewriting_32k/train/writing_abstain": 0.0,
+        "Explore_Instruct_Rewriting_32k/train/copy_input": 0.04,
+        "Explore_Instruct_Rewriting_32k/train/gold_copy_input": 0.042,
+    }
+    assert clean.best_checkpoint_allowed(good) == (True, "ok")
+    copy = dict(good)
+    copy["Explore_Instruct_Rewriting_32k/train/copy_input"] = 0.30
+    allowed, reason = clean.best_checkpoint_allowed(copy)
+    assert not allowed
+    assert "copy" in reason
+    writing = dict(good)
+    writing["smoltalk/smol-summarize/train/writing_abstain"] = 0.02
+    allowed, reason = clean.best_checkpoint_allowed(writing)
+    assert not allowed
+    assert "writing" in reason
+    squad = dict(good)
+    squad["squad_v2/validation/answerable_f1"] = 0.61
+    allowed, reason = clean.best_checkpoint_allowed(squad)
+    assert not allowed
+    assert "SQuAD" in reason
+    assert clean.synthqa_answerable_f1(good) == 0.40
 
 
 def test_mixture_keeps_long_sources_in_the_tail():
