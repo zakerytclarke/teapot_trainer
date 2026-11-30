@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# 5-try watchdog for clean 63B SFT. Does not launch train.py / chat-first / c361db.
-# Catch-up log so e788a3 300M VAL_REPORTs are not mistaken for this run.
+# 5-try watchdog for clean 63B SFT low-LR extend. Does not launch train.py.
+# Extend log so a5c415 200M VAL_REPORTs are not mistaken for this run.
 set -u
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONUNBUFFERED=1
 unset TORCH_COMPILE
-LOG=logs/clean_sft_catchup.log
-TRAIN_PID_FILE=logs/clean_sft_catchup.pid
-WATCHDOG_PID_FILE=logs/clean_sft_catchup.watchdog.pid
+LOG=logs/clean_sft_extend.log
+TRAIN_PID_FILE=logs/clean_sft_extend.pid
+WATCHDOG_PID_FILE=logs/clean_sft_extend.watchdog.pid
 PYTHON=/home/zclarke/ml_env/bin/python3
 mkdir -p logs
 echo $$ > "$WATCHDOG_PID_FILE"
@@ -28,7 +28,7 @@ while [ "$attempt" -le "$MAX" ]; do
   if [ "$status" -eq 0 ]; then
     exit 0
   fi
-  # 9d0312 finished train+eval then SIGABRT (134) on teardown; do not fresh-restart.
+  # 9d0312 / a5c415 finished train+eval then SIGABRT (134) on teardown; do not fresh-restart.
   if grep -q "VAL_REPORT  sft_end" "$LOG" && grep -q "Saved final weights" "$LOG"; then
     echo "[watchdog] train finished; not retrying teardown crash ${status}" | tee -a "$LOG"
     exit 0

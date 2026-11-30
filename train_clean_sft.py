@@ -1,11 +1,11 @@
-"""Clean 63B SFT catch-up from e788a3 80M (itself from pretrain_63000018944tok).
+"""Clean 63B SFT low-LR extend from a5c415 180M best (sft_best_combined).
 
-Do not edit train.py. r=1 only. Peak lr 3e-4 (trainer already warms 2% and
-cosines to 10%). Agent-style answers for SynthQA / teapot-chat / summarize /
-rewrite. SQuAD uses the 2191bc probe formatters (RAG_SYSTEM, gold-only context,
-contrastive abstain — not packed distractors or gold-removed hard-neg). Hotpot
-keeps packed span gold. No tools, no SynthQA json in train. Every example fits
-in 2048. Shortfall from caps goes to UltraChat. Embedder frozen.
+Do not edit train.py. r=1 only. Peak lr 5e-5 (short 2% warmup, cosine to 10%
+of peak) — not a 3e-4 restart, which dipped SQuAD when a5c415 left e788a3.
+Same QnA-dense mix scaled to 80M. Agent-style answers for SynthQA / teapot-chat
+/ summarize / rewrite. SQuAD uses the 2191bc probe formatters. Hotpot keeps
+packed span gold. No tools, no SynthQA json in train. Every example fits in
+2048. Shortfall from caps goes to UltraChat. Embedder frozen.
 """
 
 from __future__ import annotations
@@ -73,10 +73,12 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-# Continue e788a3 80M (copy-safe, SQuAD matched 9d0312 80M) with denser QnA.
-# 62.5% UltraChat on the 300M run left SynthQA F1 0.228 vs 9d0312 0.383 at 80M.
-INIT_FROM = "runs/teapot-SmolLM2-135M-e788a3/checkpoints/sft_80024539tok_at_eval"
-TOKEN_BUDGET = 200_000_000
+# a5c415 200M combined 0.679 dipped vs 180M 0.683. Continue from that best at
+# low LR (ending a5c415 lr was 3.0e-5). Do not deliver the 200M dip.
+INIT_FROM = "runs/teapot-SmolLM2-135M-a5c415/checkpoints/sft_best_combined"
+TOKEN_BUDGET = 80_000_000
+PEAK_LR = 5e-5
+PRIOR_BEST_COMBINED = 0.682999  # a5c415 180M; do not save a worse sft_best_combined
 SEQ_LEN = 2048
 COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
 SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
@@ -86,7 +88,7 @@ HOLDOUT_DIR = Path("logs/eval_holdouts")
 EVAL_TABLE_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
 )
-EVAL_EVERY_TOKENS = 20_000_000  # 10% of 200M; finish train+eval by ~6:30 AM ET Nov 30
+EVAL_EVERY_TOKENS = 20_000_000  # 25% of 80M; leave time for samples before 8:00 AM ET
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
@@ -127,11 +129,28 @@ _FIT_SKIPS = 0
 
 
 def set_reasoning_effort_qna_dense_r1(model, phase: str) -> None:
-    """Force r=1. Unique qualname so this run does not resume e788a3 / 9d0312."""
+    """Force r=1. Kept so tests can still import the a5c415 hook."""
     model.config.reasoning_effort = 1
 
 
 def freeze_embedder_qna_dense_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Kept so tests can still import the a5c415 hook."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_extend_lowlr_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume a5c415."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_extend_lowlr_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -703,20 +722,21 @@ ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eva
 # Probe SQuAD formatters. Mild abstain cut (~13%) plus +8M SynthQA ans and
 # +3M Hotpot vs e788a3/9d0312, paid for by UltraChat. False-refusal at 80M
 # was 0.38 because the 300M mix was 62.5% chat, not because unans was 15%.
-SYNTHQA_ANS_TOKENS = 28_000_000
-SYNTHQA_UNANS_TOKENS = 3_006_220
-SYNTHQA_CONTRAST_TOKENS = 1_000_000
-HARDNEG_SQUAD_TOKENS = 1_000_000
-HARDNEG_HOTPOT_TOKENS = 1_000_000
+# Same density as a5c415 200M, scaled 80/200.
+SYNTHQA_ANS_TOKENS = 11_200_000
+SYNTHQA_UNANS_TOKENS = 1_202_488
+SYNTHQA_CONTRAST_TOKENS = 400_000
+HARDNEG_SQUAD_TOKENS = 400_000
+HARDNEG_HOTPOT_TOKENS = 400_000
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
-SQUAD_ANS_TOKENS = 27_600_000
-SQUAD_UNANS_TOKENS = 5_400_000
-HOTPOT_TOKENS = 20_000_000
-TEAPOT_TOKENS = 8_000_000
-FINEWEB_TOKENS = 12_000_000
-SUMMARIZE_TOKENS = 8_000_000
-REWRITE_TOKENS = 4_000_000
-EXPLORE_TOKENS = 6_000_000
+SQUAD_ANS_TOKENS = 11_040_000
+SQUAD_UNANS_TOKENS = 2_160_000
+HOTPOT_TOKENS = 8_000_000
+TEAPOT_TOKENS = 3_200_000
+FINEWEB_TOKENS = 4_800_000
+SUMMARIZE_TOKENS = 3_200_000
+REWRITE_TOKENS = 1_600_000
+EXPLORE_TOKENS = 2_400_000
 
 
 def _family_used() -> int:
@@ -823,9 +843,10 @@ def lock_mix(tokenizer) -> None:
     n_tea, ep_tea = _epoch_tokens(TEAPOT_AGENT, tokenizer)
     print(f" epoch synthqa unans n={n_unans} tok={ep_unans:,}; teapot n={n_tea} tok={ep_tea:,}")
 
-    SYNTHQA_UNANS_TOKENS = min(UNANS_PASSES * ep_unans, ep_unans * 41) if ep_unans else 0
-    teapot_cap = min(TEAPOT_PASSES * ep_tea, 8_000_000) if ep_tea else 8_000_000
-    TEAPOT_TOKENS = teapot_cap
+    unans_cap = min(UNANS_PASSES * ep_unans, ep_unans * 41) if ep_unans else SYNTHQA_UNANS_TOKENS
+    SYNTHQA_UNANS_TOKENS = min(SYNTHQA_UNANS_TOKENS, unans_cap)
+    teapot_cap = min(TEAPOT_PASSES * ep_tea, 8_000_000) if ep_tea else TEAPOT_TOKENS
+    TEAPOT_TOKENS = min(TEAPOT_TOKENS, teapot_cap)
 
     HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
     ULTRACHAT_TOKENS = TOKEN_BUDGET - _family_used()
@@ -1744,10 +1765,10 @@ def build_config() -> TrainingConfig:
             DatasetSpec(source=EXPLORE_EVAL, target_tokens=200_000),
             DatasetSpec(source=fineweb_edu.train, target_tokens=1_000_000),
         ],
-        lr=3e-4,
+        lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_qna_dense_r1, freeze_embedder_qna_dense_r1],
+        before_batch=[set_reasoning_effort_extend_lowlr_r1, freeze_embedder_extend_lowlr_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
@@ -1772,7 +1793,7 @@ def build_config() -> TrainingConfig:
         init_from=INIT_FROM,
         batch_size=8,
         grad_accum=16,
-        lr=3e-4,
+        lr=PEAK_LR,
         compile=False,
         weight_decay=0.1,
         eval_every_tokens=EVAL_EVERY_TOKENS,
@@ -1878,6 +1899,7 @@ def main():
     trainer = CleanSftTrainer(config=config)
     trainer.eval_example_cap = 400
     trainer.lm_eval_batches = 48
+    trainer._best_combined_score = PRIOR_BEST_COMBINED
     trainer.train(fresh=True)
 
 
