@@ -71,7 +71,8 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "format_synthqa_agent_unanswerable" in names
     assert "format_synthqa_agent_contrastive" in names
     assert "format_squad_contrastive" in names
-    assert "format_hardneg_hotpot" in names
+    assert "format_hardneg_hotpot_noleak" in names
+    assert "format_hardneg_hotpot" not in names
     assert "format_squad_answerable" in names
     assert "format_squad_unanswerable" in names
     assert "format_hardneg_squad" not in names
@@ -394,3 +395,14 @@ def test_squad_uses_probe_rag_not_packed_hardneg():
     assert c_answer == clean.ABSTAIN_TEXT
     assert row["context"] in c_prompt
     assert RAG_SYSTEM in c_prompt
+
+
+def test_hardneg_drops_when_gold_span_remains():
+    prompt = (
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        "<|im_start|>user\nContext:\nThe Oberoi group is based in Delhi.\n\n"
+        "Question: Where is the head office?<|im_end|>\n<|im_start|>assistant\n"
+    )
+    assert clean._context_contains_answer(prompt, "Delhi")
+    assert not clean._context_contains_answer(prompt, "Mumbai")
+    assert not clean._context_contains_answer(prompt, "")

@@ -325,6 +325,20 @@ def _hotpot_parts(row: dict) -> tuple[list[str], list[str]]:
     return supporting, distractors
 
 
+def _packed_context(prompt: str) -> str:
+    if "Context:\n" not in (prompt or ""):
+        return prompt or ""
+    return prompt.split("Context:\n", 1)[1].split("\n\nQuestion:", 1)[0]
+
+
+def _context_contains_answer(prompt: str, gold: str) -> bool:
+    """True when the gold answer string still sits in the packed context."""
+    span = (gold or "").strip()
+    if not span:
+        return False
+    return span.lower() in _packed_context(prompt).lower()
+
+
 def _pack_fit(
     system: str,
     gold: str,
@@ -539,7 +553,7 @@ def format_hardneg_squad(row: dict) -> tuple[str, str] | None:
     question = str(row.get("question") or "").strip()
     if not gold or not question:
         return None
-    return _pack_fit(
+    pair = _pack_fit(
         AGENT_SYSTEM,
         gold,
         question,
@@ -548,16 +562,23 @@ def format_hardneg_squad(row: dict) -> tuple[str, str] | None:
         title=str(row.get("title") or "").strip() or None,
         include_gold=False,
     )
+    if pair is None:
+        return None
+    texts = [str(t).strip() for t in texts if str(t).strip()]
+    if any(_context_contains_answer(pair[0], span) for span in texts):
+        return None
+    return pair
 
 
-def format_hardneg_hotpot(row: dict) -> tuple[str, str] | None:
-    """Gold supporting paragraphs removed; Hotpot distractors kept. Abstain."""
+def format_hardneg_hotpot_noleak(row: dict) -> tuple[str, str] | None:
+    """Gold supporting paragraphs removed; drop if the answer string remains."""
     supporting, distractors = _hotpot_parts(row)
     question = str(row.get("question") or "").strip()
+    gold_answer = str(row.get("answer") or "").strip()
     if not supporting or not distractors or not question:
         return None
     gold = "\n\n".join(supporting)
-    return _pack_fit(
+    pair = _pack_fit(
         AGENT_SYSTEM,
         gold,
         question,
@@ -566,6 +587,11 @@ def format_hardneg_hotpot(row: dict) -> tuple[str, str] | None:
         extra_hard=distractors,
         include_gold=False,
     )
+    if pair is None:
+        return None
+    if _context_contains_answer(pair[0], gold_answer):
+        return None
+    return pair
 
 
 def format_ultrachat_fit(row: dict) -> list[tuple[str, str]] | None:
@@ -648,7 +674,7 @@ SQUAD_SPAN_EVAL = SQUAD_V2_VAL
 HOTPOT_SPAN = HOTPOT.formatted(format_hotpot_span, token_loss_weight_fn=_SPAN_WEIGHT)
 HOTPOT_SPAN_EVAL = HOTPOT_VAL.formatted(format_hotpot_span_eval, token_loss_weight_fn=_SPAN_WEIGHT)
 HARDNEG_SQUAD = SQUAD_V2_CONTRASTIVE
-HARDNEG_HOTPOT = HOTPOT.formatted(format_hardneg_hotpot, token_loss_weight_fn=_SPAN_WEIGHT)
+HARDNEG_HOTPOT = HOTPOT.formatted(format_hardneg_hotpot_noleak, token_loss_weight_fn=_SPAN_WEIGHT)
 TEAPOT_AGENT = teapot_chat.train.formatted(format_teapot_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_FIT = ULTRACHAT.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_EVAL = ultrachat.test.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
