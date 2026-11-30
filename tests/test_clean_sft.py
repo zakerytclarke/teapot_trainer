@@ -36,6 +36,7 @@ from train_clean_sft import (
     freeze_embedder_synthqa_noleak_r1,
     freeze_embedder_synthqa_lowlr_r1,
     freeze_embedder_rewrite_json_r1,
+    freeze_embedder_userinstr_r1,
     is_copy_input,
     is_writing_refusal,
     qna_abstain_share,
@@ -46,11 +47,17 @@ from train_clean_sft import (
     set_reasoning_effort_synthqa_noleak_r1,
     set_reasoning_effort_synthqa_lowlr_r1,
     set_reasoning_effort_rewrite_json_r1,
+    set_reasoning_effort_userinstr_r1,
     format_synthqa_json,
     format_explore_reformat,
+    format_smol_rewrite,
+    format_smol_summarize,
+    format_squad_json_extract,
     JSON_SYSTEM,
+    GENERIC_ASSISTANT_SYSTEM,
     REFORMAT_TOKENS,
     SYNTHQA_JSON_TOKENS,
+    SQUAD_JSON_TOKENS,
 )
 
 
@@ -62,7 +69,7 @@ def _fn(spec):
 def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     config = build_config()
     assert config.init_from == INIT_FROM
-    assert "dcbf9a" in config.init_from
+    assert "567305" in config.init_from
     assert "sft_best_combined" in config.init_from
     assert "a5c415" not in config.init_from
     assert "9d0312" not in config.init_from
@@ -80,21 +87,23 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert phase.lr == 3e-5
     assert phase.checkpoint.every_tokens == 1_000_000
     assert phase.compile is False
-    assert phase.before_batch[0] is set_reasoning_effort_rewrite_json_r1
-    assert phase.before_batch[1] is freeze_embedder_rewrite_json_r1
+    assert phase.before_batch[0] is set_reasoning_effort_userinstr_r1
+    assert phase.before_batch[1] is freeze_embedder_userinstr_r1
     assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
 
     names = [_fn(spec) for spec in phase.datasets]
-    assert "format_ultrachat_fit" in names
+    assert "format_smol_rewrite" in names
+    assert "format_smol_summarize" in names
     assert "format_explore_rewrite" in names
     assert "format_explore_reformat" in names
     assert "format_synthqa_json" in names
+    assert "format_squad_json_extract" in names
     assert "format_synthqa_replay" in names
     assert "format_squad_answerable" in names
     assert "format_synthqa_agent_unanswerable" not in names
     assert "format_hardneg_hotpot_noleak" not in names
     train_subsets = {spec.source.subset for spec in phase.datasets}
-    assert "smol-summarize" not in train_subsets
+    assert "smol-summarize" in train_subsets
     assert "smol-rewrite" in train_subsets
     train_names = {spec.source.name for spec in phase.datasets}
     assert "Wanfq/Explore_Instruct_Rewriting_32k" in train_names
@@ -103,15 +112,16 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
 
     assert SYNTHQA_ANS_TOKENS == 500_000
-    assert SYNTHQA_JSON_TOKENS == 700_000
+    assert SYNTHQA_JSON_TOKENS == 550_000
+    assert SQUAD_JSON_TOKENS == 150_000
     assert SYNTHQA_UNANS_TOKENS == 0
     assert SYNTHQA_CONTRAST_TOKENS == 0
     assert SQUAD_UNANS_TOKENS == 0
     assert SQUAD_ANS_TOKENS == 300_000
     assert REFORMAT_TOKENS == 400_000
-    assert SUMMARIZE_TOKENS == 0
-    assert REWRITE_TOKENS == 2_200_000
-    assert EXPLORE_TOKENS == 1_900_000
+    assert SUMMARIZE_TOKENS == 400_000
+    assert REWRITE_TOKENS == 2_000_000
+    assert EXPLORE_TOKENS == 1_700_000
     assert FINEWEB_TOKENS == 0
     assert HOTPOT_TOKENS == 0
     assert HARDNEG_TOKENS == 0
@@ -138,6 +148,71 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert "multiturn_kremlin" in sample_names
     assert "json_sale_year" in sample_names
     assert CleanSftTrainer is not None
+
+
+def test_smol_rewrite_puts_instruction_in_user_about_sixty_percent():
+    user_instr = 0
+    original = 0
+    for i in range(40):
+        source = f"hey can u tell me when stonehenge was built thanks {i}"
+        gold = f"Could you tell me when Stonehenge was built? {i}"
+        packed = format_smol_rewrite(
+            {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You're an AI assistant for text re-writing. Rewrite the input text to make it more formal while maintaining its main points.",
+                    },
+                    {"role": "user", "content": source},
+                    {"role": "assistant", "content": gold},
+                ]
+            }
+        )
+        assert packed is not None
+        prompt, answer = packed[-1]
+        assert answer == gold
+        assert AGENT_SYSTEM not in prompt
+        if GENERIC_ASSISTANT_SYSTEM in prompt and "to be more formal" in prompt:
+            user_instr += 1
+            assert source in prompt
+            assert "You're an AI assistant for text re-writing" not in prompt
+        else:
+            original += 1
+            assert "You're an AI assistant for text re-writing" in prompt
+    assert user_instr + original == 40
+    assert 18 <= user_instr <= 30, (user_instr, original)
+
+
+def test_smol_summarize_user_instruction_variant():
+    packed = format_smol_summarize(
+        {
+            "messages": [
+                {"role": "system", "content": "Provide a concise summary of the input text."},
+                {"role": "user", "content": "The NSFNET backbone was upgraded in 1988."},
+                {"role": "assistant", "content": "NSFNET was upgraded in 1988."},
+            ]
+        }
+    )
+    assert packed is not None
+    prompt, answer = packed[-1]
+    assert answer == "NSFNET was upgraded in 1988."
+    assert AGENT_SYSTEM not in prompt
+
+
+def test_squad_json_extract_is_json_not_synthqa():
+    packed = format_squad_json_extract(
+        {
+            "answers": {"text": ["speed"], "answer_start": [50]},
+            "context": "The NSFNET backbone was upgraded in 1988. NSF helped the network enhance speed.",
+            "question": "NSF helped the network enhance what?",
+        }
+    )
+    assert packed is not None
+    prompt, answer = packed
+    assert JSON_SYSTEM in prompt
+    assert AGENT_SYSTEM not in prompt
+    parsed = __import__("json").loads(answer)
+    assert parsed.get("answer") == "speed" or parsed == {"question": "NSF helped the network enhance what?", "answer": "speed"}
 
 
 def test_json_formatter_uses_json_system_and_skips_invalid():
@@ -227,7 +302,16 @@ def test_explore_rewrite_formatter_fits():
     assert pair is not None
     prompt, answer = pair[-1]
     assert "professional" in prompt
-    assert EXPLORE_REWRITE_SYSTEM in prompt
+    key = (
+        "Rewrite this sentence to make it more professional for a business report.\n"
+        "Our team worked very hard to complete the project on time, despite several setbacks.\n"
+        "The group finished the assignment punctually in the face of delays."
+    )
+    if clean._use_user_instruction(key):
+        assert GENERIC_ASSISTANT_SYSTEM in prompt
+        assert EXPLORE_REWRITE_SYSTEM not in prompt
+    else:
+        assert EXPLORE_REWRITE_SYSTEM in prompt
     assert "punctually" in answer
     assert format_explore_rewrite({"instruction": "x", "input": "y", "output": ""}) is None
 
@@ -268,6 +352,8 @@ def test_r1_hook_always_sets_one():
     set_reasoning_effort_synthqa_lowlr_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
     set_reasoning_effort_rewrite_json_r1(probe, "sft")
+    assert probe.config.reasoning_effort == 1
+    set_reasoning_effort_userinstr_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
 
 
@@ -471,8 +557,8 @@ def test_explore_filters_near_copy_gold_and_adds_system():
     kept_eval = format_explore_rewrite_eval(near)
     assert kept_eval is not None
     prompt, _ = kept_eval[-1]
-    assert EXPLORE_REWRITE_SYSTEM in prompt
     assert AGENT_SYSTEM not in prompt
+    assert GENERIC_ASSISTANT_SYSTEM in prompt or EXPLORE_REWRITE_SYSTEM in prompt
     rewrite = {
         "instruction": "Make this more formal.",
         "input": "hey the cat sat on the mat",
@@ -481,9 +567,9 @@ def test_explore_filters_near_copy_gold_and_adds_system():
     kept = format_explore_rewrite(rewrite)
     assert kept is not None
     prompt, answer = kept[-1]
-    assert EXPLORE_REWRITE_SYSTEM in prompt
-    assert "Do not copy the input unchanged." in prompt
     assert AGENT_SYSTEM not in prompt
+    assert GENERIC_ASSISTANT_SYSTEM in prompt or EXPLORE_REWRITE_SYSTEM in prompt
+    assert "formal" in prompt.lower()
     assert answer == "The feline rested upon the rug."
 
 
@@ -549,7 +635,7 @@ def test_squad_uses_probe_rag_not_packed_hardneg():
     push_chat_format("smollm")
     names = [_fn(spec) for spec in clean.build_config().phases[0].datasets]
     squad_train = [name for name in names if name and "squad" in name]
-    assert squad_train == ["format_squad_answerable"]
+    assert set(squad_train) == {"format_squad_answerable", "format_squad_json_extract"}
     eval_names = [_fn(spec) for spec in clean.build_config().phases[0].eval_datasets]
     assert "format_squad" in eval_names
     row = {

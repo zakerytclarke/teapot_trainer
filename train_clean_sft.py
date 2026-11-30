@@ -1,10 +1,11 @@
-"""Rewrite/reformat/JSON fine-tune from dcbf9a 5M SynthQA-F1 best.
+"""User-turn instruction continuation from 567305 best.
 
-Do not edit train.py. r=1 only. Peak lr 3e-5. Train rewrite + reformat +
-JSON-format with ~13% SynthQA/SQuAD replay. Eval every 1M. JSON uses a JSON
-system prompt (dcbf9a packed JSON under the sentence AGENT_SYSTEM). Publish
-a named HF revision only if rewrite/reformat samples improve and SynthQA F1
-stays >= 0.387. Never push main. Embedder frozen.
+Do not edit train.py. r=1 only. Peak lr 3e-5. ~60% of rewrite / Explore
+reformat / smol-summarize rows put the instruction in the user turn under a
+generic assistant system (how the locked probes look). ~40% keep the original
+packing. ~13% QnA replay. Extra SQuAD JSON-extract rows. Eval every 1M.
+Publish a named HF revision only if rewrite/reformat probes improve and
+SynthQA F1 stays >= 0.387. Never push main. Embedder frozen.
 """
 
 from __future__ import annotations
@@ -72,8 +73,8 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-# dcbf9a 5M F1 0.396. Rewrite/reformat/JSON-only fine-tune; 13% QnA replay.
-INIT_FROM = "runs/teapot-SmolLM2-135M-dcbf9a/checkpoints/sft_best_combined"
+# 567305 best (4M F1 0.399). User-turn instruction continuation; 13% QnA replay.
+INIT_FROM = "runs/teapot-SmolLM2-135M-567305/checkpoints/sft_best_combined"
 TOKEN_BUDGET = 6_000_000
 PEAK_LR = 3e-5
 PRIOR_BEST_SYNTHQA_F1 = 0.387  # publish floor; do not save a worse SynthQA F1
@@ -115,6 +116,8 @@ SUMMARIZE_SYSTEM = (
     "say the context does not contain the answer."
 )
 EXPLORE_REWRITE_SYSTEM = "Rewrite as instructed. Do not copy the input unchanged."
+GENERIC_ASSISTANT_SYSTEM = "You are a helpful assistant."
+USER_INSTR_RATE = 0.60
 # False-refusal terms are included three times as often as unans-abstain terms so
 # over-refusal cannot beat usefulness in sft_best_combined.
 FALSE_REFUSAL_WEIGHT = 3
@@ -226,6 +229,23 @@ def set_reasoning_effort_rewrite_json_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_rewrite_json_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_userinstr_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume 567305."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_userinstr_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -754,6 +774,116 @@ def format_ultrachat_fit(row: dict) -> list[tuple[str, str]] | None:
     return None
 
 
+def _stable01(key: str) -> float:
+    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) / 0xFFFFFFFF
+
+
+def _use_user_instruction(key: str) -> bool:
+    return _stable01(key) < USER_INSTR_RATE
+
+
+def _rng(key: str) -> random.Random:
+    return random.Random(hashlib.md5(key.encode("utf-8")).hexdigest())
+
+
+def _assistant_turns(row: dict) -> tuple[str, str, str] | None:
+    system = ""
+    user = ""
+    answer = ""
+    for message in row.get("messages") or []:
+        role = str(message.get("role") or "").lower()
+        content = str(message.get("content") or "").strip()
+        if role == "system" and content:
+            system = content
+        elif role == "user" and content:
+            user = content
+        elif role == "assistant" and content:
+            answer = content
+    if not user or not answer:
+        return None
+    return system, user, answer
+
+
+def _style_from_rewrite_system(system: str) -> str:
+    low = (system or "").lower()
+    for style in ("concise", "formal", "professional", "casual", "friendly", "polite", "neutral"):
+        if style in low:
+            return style
+    return "clear"
+
+
+def _place_user_instruction(instruction: str, text: str, key: str) -> str:
+    """~half instruction-before-text, ~half after. Varied phrasings."""
+    instruction = (instruction or "").strip().rstrip(":")
+    text = (text or "").strip()
+    rng = _rng(key + "|place")
+    before = (
+        f"{instruction}:\n\n{text}",
+        f"{instruction}.\n\n{text}",
+        f"Please {instruction[0].lower() + instruction[1:] if instruction else 'rewrite this'}:\n\n{text}",
+    )
+    after = (
+        f"{text}\n\n{instruction}.",
+        f"{text}\n\n{instruction}:",
+        f"{text}\n\nPlease {instruction[0].lower() + instruction[1:] if instruction else 'rewrite this'}.",
+    )
+    pool = before if rng.random() < 0.5 else after
+    return pool[rng.randrange(len(pool))]
+
+
+def format_smol_rewrite(row: dict) -> list[tuple[str, str]] | None:
+    """~60% instruction in the user turn under GENERIC_ASSISTANT_SYSTEM."""
+    turns = _assistant_turns(row)
+    if turns is None:
+        return None
+    system, source, answer = turns
+    if not _use_user_instruction(source + "\n" + answer):
+        return format_ultrachat_fit(row)
+    style = _style_from_rewrite_system(system)
+    instruction = f"Rewrite the following to be more {style}"
+    user = _place_user_instruction(instruction, source, source + answer)
+    return format_ultrachat_fit(
+        {
+            "messages": [
+                {"role": "system", "content": GENERIC_ASSISTANT_SYSTEM},
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": answer},
+            ]
+        }
+    )
+
+
+def format_smol_summarize(row: dict) -> list[tuple[str, str]] | None:
+    turns = _assistant_turns(row)
+    if turns is None:
+        return None
+    _system, source, answer = turns
+    if not _use_user_instruction("sum|" + source + "\n" + answer):
+        return format_ultrachat_fit(row)
+    rng = _rng("sum|" + source + answer)
+    before = (
+        f"Summarize the following:\n\n{source}",
+        f"Write a concise summary of this:\n\n{source}",
+        f"Provide a short summary:\n\n{source}",
+    )
+    after = (
+        f"{source}\n\nSummarize the above.",
+        f"{source}\n\nWrite a concise summary of the text above.",
+        f"{source}\n\nProvide a short summary.",
+    )
+    user = (before if rng.random() < 0.5 else after)[rng.randrange(3)]
+    return format_ultrachat_fit(
+        {
+            "messages": [
+                {"role": "system", "content": GENERIC_ASSISTANT_SYSTEM},
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": answer},
+            ]
+        }
+    )
+
+
 def format_teapot_fit(row: dict) -> tuple[str, str] | None:
     pair = format_teapot_chat(row)
     if pair is None:
@@ -774,11 +904,17 @@ def format_explore_rewrite(row: dict, *, filter_near_copy: bool = True) -> list[
         return None
     if filter_near_copy and source and token_f1(answer, source) >= EXPLORE_NEAR_COPY_F1:
         return None
-    user = f"{instruction}\n\n{source}" if source else instruction
+    key = instruction + "\n" + source + "\n" + answer
+    if _use_user_instruction(key):
+        user = _place_user_instruction(instruction, source, key) if source else instruction
+        system = GENERIC_ASSISTANT_SYSTEM
+    else:
+        user = f"{instruction}\n\n{source}" if source else instruction
+        system = EXPLORE_REWRITE_SYSTEM
     return format_ultrachat_fit(
         {
             "messages": [
-                {"role": "system", "content": EXPLORE_REWRITE_SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": user},
                 {"role": "assistant", "content": answer},
             ]
@@ -809,6 +945,44 @@ def format_explore_reformat(row: dict) -> list[tuple[str, str]] | None:
     return format_explore_rewrite(row, filter_near_copy=False)
 
 
+_SQUAD_JSON_ASKS = (
+    'output the answer as Json with key "answer"',
+    "Give the answer in Json.",
+    'Return JSON {"answer": ...} for this question.',
+    "Extract a JSON object with keys \"question\" and \"answer\".",
+    "output the answer and year in Json",
+)
+
+
+def format_squad_json_extract(row: dict) -> tuple[str, str] | None:
+    """Hand-varied JSON extraction on SQuAD spans (not SynthQA)."""
+    texts = (row.get("answers") or {}).get("text") or []
+    answer = next((str(t).strip() for t in texts if str(t).strip()), "")
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not answer or not context or not question:
+        return None
+    rng = _rng("json|" + question + "|" + answer)
+    ask = _SQUAD_JSON_ASKS[rng.randrange(len(_SQUAD_JSON_ASKS))]
+    if "question" in ask and "answer" in ask:
+        gold = json.dumps({"question": question, "answer": answer}, ensure_ascii=False)
+    else:
+        gold = json.dumps({"answer": answer}, ensure_ascii=False)
+    if rng.random() < 0.5:
+        user = f"Context:\n{context}\n\nQuestion: {ask} {question}"
+    else:
+        user = f"{ask}\n\n{context}\n\n{question}"
+    prompt = render_prompt(
+        [
+            {"role": "system", "content": JSON_SYSTEM},
+            {"role": "user", "content": user},
+        ]
+    )
+    if not _fits(prompt, gold):
+        return None
+    return prompt, gold
+
+
 SYNTHQA_AGENT_ANS = SYNTHQA.formatted(format_synthqa_agent_answerable, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_AGENT_UNANS = SYNTHQA.formatted(format_synthqa_agent_unanswerable, token_loss_weight_fn=_SPAN_WEIGHT)
 SYNTHQA_AGENT_CONTRAST = SYNTHQA.formatted(format_synthqa_agent_contrastive, token_loss_weight_fn=_SPAN_WEIGHT)
@@ -826,8 +1000,9 @@ HARDNEG_HOTPOT = HOTPOT.formatted(format_hardneg_hotpot_noleak, token_loss_weigh
 TEAPOT_AGENT = teapot_chat.train.formatted(format_teapot_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_FIT = ULTRACHAT.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
 ULTRACHAT_EVAL = ultrachat.test.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
-SUMMARIZE_FIT = SMOLTALK_SUMMARIZE.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
-REWRITE_FIT = SMOLTALK_REWRITE.formatted(format_ultrachat_fit, token_loss_weight_fn=_STOP_WEIGHT)
+SUMMARIZE_FIT = SMOLTALK_SUMMARIZE.formatted(format_smol_summarize, token_loss_weight_fn=_STOP_WEIGHT)
+REWRITE_FIT = SMOLTALK_REWRITE.formatted(format_smol_rewrite, token_loss_weight_fn=_STOP_WEIGHT)
+SQUAD_JSON_EXTRACT = SQUAD_V2_ANSWERABLE.formatted(format_squad_json_extract, token_loss_weight_fn=_SPAN_WEIGHT)
 EXPLORE_REWRITE = DatasetSourceConfig(
     name="Wanfq/Explore_Instruct_Rewriting_32k",
     split="train",
@@ -843,8 +1018,9 @@ REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# Rewrite/reformat/JSON 6M + 13% QnA replay. Unused families stay 0.
-SYNTHQA_JSON_TOKENS = 700_000
+# User-turn instruction 6M + 13% QnA replay. Unused families stay 0.
+SYNTHQA_JSON_TOKENS = 550_000
+SQUAD_JSON_TOKENS = 150_000  # few hundred SQuAD JSON-extract rows
 SYNTHQA_ANS_TOKENS = 500_000  # replay, no json
 SYNTHQA_UNANS_TOKENS = 0
 SYNTHQA_CONTRAST_TOKENS = 0
@@ -856,15 +1032,16 @@ SQUAD_UNANS_TOKENS = 0
 HOTPOT_TOKENS = 0
 TEAPOT_TOKENS = 0
 FINEWEB_TOKENS = 0
-SUMMARIZE_TOKENS = 0
-REWRITE_TOKENS = 2_200_000
-EXPLORE_TOKENS = 1_900_000
+SUMMARIZE_TOKENS = 400_000
+REWRITE_TOKENS = 2_000_000
+EXPLORE_TOKENS = 1_700_000
 REFORMAT_TOKENS = 400_000
 
 
 def _family_used() -> int:
     return (
         SYNTHQA_JSON_TOKENS
+        + SQUAD_JSON_TOKENS
         + SYNTHQA_ANS_TOKENS
         + SYNTHQA_UNANS_TOKENS
         + SYNTHQA_CONTRAST_TOKENS
@@ -967,9 +1144,11 @@ def lock_mix(tokenizer) -> None:
 def print_mix() -> None:
     families = [
         ("smol-rewrite", REWRITE_TOKENS),
+        ("smol-summarize", SUMMARIZE_TOKENS),
         ("Explore-Instruct rewrite", EXPLORE_TOKENS),
         ("Explore reformat", REFORMAT_TOKENS),
         ("SynthQA JSON", SYNTHQA_JSON_TOKENS),
+        ("SQuAD JSON extract", SQUAD_JSON_TOKENS),
         ("SynthQA replay", SYNTHQA_ANS_TOKENS),
         ("SQuAD replay", SQUAD_ANS_TOKENS),
     ]
@@ -986,9 +1165,11 @@ def print_mix() -> None:
 def _mix_datasets() -> list[DatasetSpec]:
     specs = [
         DatasetSpec(source=REWRITE_FIT, target_tokens=REWRITE_TOKENS, weight=REWRITE_TOKENS / 1_000_000),
+        DatasetSpec(source=SUMMARIZE_FIT, target_tokens=SUMMARIZE_TOKENS, weight=max(SUMMARIZE_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=EXPLORE_REWRITE, target_tokens=EXPLORE_TOKENS, weight=EXPLORE_TOKENS / 1_000_000),
         DatasetSpec(source=EXPLORE_REFORMAT, target_tokens=REFORMAT_TOKENS, weight=max(REFORMAT_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=SYNTHQA_JSON, target_tokens=SYNTHQA_JSON_TOKENS, weight=max(SYNTHQA_JSON_TOKENS / 1_000_000, 0.01)),
+        DatasetSpec(source=SQUAD_JSON_EXTRACT, target_tokens=SQUAD_JSON_TOKENS, weight=max(SQUAD_JSON_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=SYNTHQA_REPLAY, target_tokens=SYNTHQA_ANS_TOKENS, weight=max(SYNTHQA_ANS_TOKENS / 1_000_000, 0.01)),
         DatasetSpec(source=SQUAD_SPAN_ANS, target_tokens=SQUAD_ANS_TOKENS, weight=max(SQUAD_ANS_TOKENS / 1_000_000, 0.01)),
     ]
@@ -1525,10 +1706,29 @@ def append_rewrite_samples(phase_name: str, step: int, flat: dict[str, float], s
     path = REWRITE_SAMPLES_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     text = path.read_text() if path.exists() else ""
-    token_re = re.compile(rf"^\| {tokens} \|.*\n", re.M)
-    if token_re.search(text):
-        text = token_re.sub(table_row + "\n", text)
-    else:
+    lines = text.splitlines(keepends=True)
+    token_re = re.compile(rf"^\| {tokens} \|")
+    replaced = False
+    table_end = None
+    in_table = False
+    for index, line in enumerate(lines):
+        if line.startswith("| Tokens |"):
+            in_table = True
+            continue
+        if in_table:
+            if token_re.match(line):
+                lines[index] = table_row + "\n"
+                replaced = True
+                break
+            if line.startswith("|"):
+                table_end = index
+            else:
+                break
+    if not replaced and table_end is not None:
+        lines.insert(table_end + 1, table_row + "\n")
+        replaced = True
+    text = "".join(lines)
+    if not replaced:
         if text and not text.endswith("\n"):
             text += "\n"
         text += table_row + "\n"
@@ -2024,7 +2224,7 @@ def build_config() -> TrainingConfig:
         lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_rewrite_json_r1, freeze_embedder_rewrite_json_r1],
+        before_batch=[set_reasoning_effort_userinstr_r1, freeze_embedder_userinstr_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
@@ -2060,9 +2260,11 @@ def build_config() -> TrainingConfig:
 def report_all_fit() -> int:
     stats = [
         family_fit_stats(REWRITE_FIT, "smol-rewrite", cap=200),
+        family_fit_stats(SUMMARIZE_FIT, "smol-summarize", cap=120),
         family_fit_stats(EXPLORE_REWRITE, "Explore-Instruct", cap=200),
         family_fit_stats(EXPLORE_REFORMAT, "Explore-reformat", cap=120),
         family_fit_stats(SYNTHQA_JSON, "SynthQA-json", cap=120),
+        family_fit_stats(SQUAD_JSON_EXTRACT, "SQuAD-json", cap=80),
         family_fit_stats(SYNTHQA_REPLAY, "SynthQA-replay", cap=120),
     ]
     overflow = sum(item["overflow"] for item in stats)
