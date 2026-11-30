@@ -1,4 +1,4 @@
-"""Clean 63B SFT from pretrain_63000018944tok (base, not _sft).
+"""Clean 63B SFT catch-up from e788a3 80M (itself from pretrain_63000018944tok).
 
 Do not edit train.py. r=1 only. Peak lr 3e-4 (trainer already warms 2% and
 cosines to 10%). Agent-style answers for SynthQA / teapot-chat / summarize /
@@ -73,8 +73,10 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
-TOKEN_BUDGET = 300_000_000
+# Continue e788a3 80M (copy-safe, SQuAD matched 9d0312 80M) with denser QnA.
+# 62.5% UltraChat on the 300M run left SynthQA F1 0.228 vs 9d0312 0.383 at 80M.
+INIT_FROM = "runs/teapot-SmolLM2-135M-e788a3/checkpoints/sft_80024539tok_at_eval"
+TOKEN_BUDGET = 200_000_000
 SEQ_LEN = 2048
 COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
 SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
@@ -84,7 +86,7 @@ HOLDOUT_DIR = Path("logs/eval_holdouts")
 EVAL_TABLE_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
 )
-EVAL_EVERY_TOKENS = 20_000_000  # 10% of 200M; finish train+eval by 7:00 AM ET Nov 30
+EVAL_EVERY_TOKENS = 20_000_000  # 10% of 200M; finish train+eval by ~6:30 AM ET Nov 30
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
@@ -124,12 +126,12 @@ _TOKENIZER = None
 _FIT_SKIPS = 0
 
 
-def set_reasoning_effort_clean_r1(model, phase: str) -> None:
-    """Force r=1. Unique qualname so this run does not resume 21e474 / dcbbef."""
+def set_reasoning_effort_qna_dense_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume e788a3 / 9d0312."""
     model.config.reasoning_effort = 1
 
 
-def freeze_embedder_clean_r1(model, phase: str) -> None:
+def freeze_embedder_qna_dense_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -698,8 +700,10 @@ ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eva
 # SynthQA stayed flat. Packed ans labels were clean, but (1) train packed ~7
 # paragraphs vs gold-only eval, (2) 21% of gold-removed hard-neg still contained
 # the gold span with an abstain target, (3) SPAN_SYSTEM ≠ 2191bc RAG_SYSTEM.
-# Use the probe SQuAD formatters. Keep 15% QnA abstain token share.
-SYNTHQA_ANS_TOKENS = 20_000_000
+# Probe SQuAD formatters. Mild abstain cut (~13%) plus +8M SynthQA ans and
+# +3M Hotpot vs e788a3/9d0312, paid for by UltraChat. False-refusal at 80M
+# was 0.38 because the 300M mix was 62.5% chat, not because unans was 15%.
+SYNTHQA_ANS_TOKENS = 28_000_000
 SYNTHQA_UNANS_TOKENS = 3_006_220
 SYNTHQA_CONTRAST_TOKENS = 1_000_000
 HARDNEG_SQUAD_TOKENS = 1_000_000
@@ -707,7 +711,7 @@ HARDNEG_HOTPOT_TOKENS = 1_000_000
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
 SQUAD_ANS_TOKENS = 27_600_000
 SQUAD_UNANS_TOKENS = 5_400_000
-HOTPOT_TOKENS = 17_000_000
+HOTPOT_TOKENS = 20_000_000
 TEAPOT_TOKENS = 8_000_000
 FINEWEB_TOKENS = 12_000_000
 SUMMARIZE_TOKENS = 8_000_000
@@ -809,7 +813,7 @@ def lock_mix(tokenizer) -> None:
 
     Do not reset SynthQA ans back to a 2:1 family split — that plus 16M hard-neg
     put abstain targets at ~38% of QnA and washed the 20M checkpoint. Keep
-    SynthQA unans; this restart cuts SQuAD unans and hard-neg to ~15% of QnA.
+    SynthQA unans; ans/Hotpot bumps drop abstain share to ~13% of QnA.
     """
     global SYNTHQA_UNANS_TOKENS, HARDNEG_TOKENS, TEAPOT_TOKENS, ULTRACHAT_TOKENS
 
@@ -1743,7 +1747,7 @@ def build_config() -> TrainingConfig:
         lr=3e-4,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_clean_r1, freeze_embedder_clean_r1],
+        before_batch=[set_reasoning_effort_qna_dense_r1, freeze_embedder_qna_dense_r1],
         fork=False,
         task_eval=False,
         eval_during=True,

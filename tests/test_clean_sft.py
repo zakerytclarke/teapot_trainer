@@ -30,12 +30,12 @@ from train_clean_sft import (
     format_explore_rewrite_eval,
     format_synthqa_agent_answerable,
     format_ultrachat_fit,
-    freeze_embedder_clean_r1,
+    freeze_embedder_qna_dense_r1,
     is_copy_input,
     is_writing_refusal,
     qna_abstain_share,
     rouge_l_f1,
-    set_reasoning_effort_clean_r1,
+    set_reasoning_effort_qna_dense_r1,
 )
 
 
@@ -47,7 +47,9 @@ def _fn(spec):
 def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     config = build_config()
     assert config.init_from == INIT_FROM
-    assert "pretrain_63000018944tok" in config.init_from
+    assert "e788a3" in config.init_from
+    assert "sft_80024539tok_at_eval" in config.init_from
+    assert "9d0312" not in config.init_from
     assert not config.init_from.endswith("_sft")
     assert "dcbbef" not in config.init_from
     assert "c361db" not in config.init_from
@@ -58,12 +60,12 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 20_000_000
 
     phase = config.phases[0]
-    assert phase.token_budget == TOKEN_BUDGET == 300_000_000
+    assert phase.token_budget == TOKEN_BUDGET == 200_000_000
     assert phase.lr == 3e-4
     assert phase.checkpoint.every_tokens == 20_000_000
     assert phase.compile is False
-    assert phase.before_batch[0] is set_reasoning_effort_clean_r1
-    assert phase.before_batch[1] is freeze_embedder_clean_r1
+    assert phase.before_batch[0] is set_reasoning_effort_qna_dense_r1
+    assert phase.before_batch[1] is freeze_embedder_qna_dense_r1
     assert sum(spec.target_tokens for spec in phase.datasets) == TOKEN_BUDGET
 
     names = [_fn(spec) for spec in phase.datasets]
@@ -91,7 +93,7 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert ("HuggingFaceTB/smoltalk", "apigen-80k", "format_apigen_aliased") not in train_keys
 
     assert SYNTHQA_ANS_TOKENS >= SYNTHQA_UNANS_TOKENS + SYNTHQA_CONTRAST_TOKENS - 1
-    assert SYNTHQA_ANS_TOKENS == 20_000_000
+    assert SYNTHQA_ANS_TOKENS == 28_000_000
     assert SYNTHQA_CONTRAST_TOKENS == 1_000_000
     assert SQUAD_UNANS_TOKENS == 5_400_000
     assert SQUAD_ANS_TOKENS == 27_600_000
@@ -114,11 +116,11 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert REWRITE_TOKENS == 4_000_000
     assert EXPLORE_TOKENS == 6_000_000
     assert FINEWEB_TOKENS == 12_000_000
-    assert HOTPOT_TOKENS == 17_000_000
+    assert HOTPOT_TOKENS == 20_000_000
     assert HARDNEG_TOKENS == 2_000_000
     assert TEAPOT_TOKENS <= 8_000_000
     abstain, qna, share = qna_abstain_share()
-    assert 0.14 <= share <= 0.16
+    assert 0.12 <= share <= 0.16
     eval_roles = {spec.source.role for spec in phase.eval_datasets}
     assert "eval_cached" in eval_roles
 
@@ -197,9 +199,9 @@ def test_r1_hook_always_sets_one():
             self.config = type("Config", (), {"reasoning_effort": 9})()
 
     probe = Probe()
-    set_reasoning_effort_clean_r1(probe, "sft")
+    set_reasoning_effort_qna_dense_r1(probe, "sft")
     assert probe.config.reasoning_effort == 1
-    set_reasoning_effort_clean_r1(probe, "pretrain")
+    set_reasoning_effort_qna_dense_r1(probe, "pretrain")
     assert probe.config.reasoning_effort == 1
 
 

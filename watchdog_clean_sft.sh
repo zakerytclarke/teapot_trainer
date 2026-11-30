@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # 5-try watchdog for clean 63B SFT. Does not launch train.py / chat-first / c361db.
-# New log so 9d0312's finished VAL_REPORT sft_end is not mistaken for this run.
+# Catch-up log so e788a3 300M VAL_REPORTs are not mistaken for this run.
 set -u
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONUNBUFFERED=1
 unset TORCH_COMPILE
-LOG=logs/clean_sft_long.log
-TRAIN_PID_FILE=logs/clean_sft_long.pid
-WATCHDOG_PID_FILE=logs/clean_sft_long.watchdog.pid
+LOG=logs/clean_sft_catchup.log
+TRAIN_PID_FILE=logs/clean_sft_catchup.pid
+WATCHDOG_PID_FILE=logs/clean_sft_catchup.watchdog.pid
 PYTHON=/home/zclarke/ml_env/bin/python3
 mkdir -p logs
 echo $$ > "$WATCHDOG_PID_FILE"
