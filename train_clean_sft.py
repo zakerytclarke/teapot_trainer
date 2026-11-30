@@ -74,7 +74,7 @@ from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap
 
 INIT_FROM = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
-TOKEN_BUDGET = 200_000_000
+TOKEN_BUDGET = 300_000_000
 SEQ_LEN = 2048
 COLLAPSE_PATH = Path("logs/clean_sft_collapse.json")
 SAMPLES_PATH = Path("logs/clean_sft_samples.jsonl")
@@ -111,6 +111,7 @@ UNANS_ABSTAIN_WEIGHT = 1
 # Explore copy may sit a bit above gold; beyond this slack, flag and penalize.
 EXPLORE_COPY_SLACK = 0.15
 EXPLORE_COPY_WEIGHT = 3
+EXPLORE_NEAR_COPY_F1 = 0.35
 
 # Caps so nothing retires mid-run (restart wall is 41). SynthQA unans ~20 passes.
 UNANS_PASSES = 20
@@ -647,8 +648,7 @@ def format_explore_rewrite(row: dict, *, filter_near_copy: bool = True) -> list[
     answer = str(row.get("output") or "").strip()
     if not instruction or not answer:
         return None
-    # 0.50 for 9d0312. Longer-run launch: tighten to 0.35 (do not change mid-run).
-    if filter_near_copy and source and token_f1(answer, source) >= 0.50:
+    if filter_near_copy and source and token_f1(answer, source) >= EXPLORE_NEAR_COPY_F1:
         return None
     user = f"{instruction}\n\n{source}" if source else instruction
     return format_ultrachat_fit(
@@ -712,8 +712,7 @@ TEAPOT_TOKENS = 8_000_000
 FINEWEB_TOKENS = 12_000_000
 SUMMARIZE_TOKENS = 8_000_000
 REWRITE_TOKENS = 4_000_000
-# Longer-run launch: raise to 6M from UltraChat slack. Do not bump mid-9d0312.
-EXPLORE_TOKENS = 4_000_000
+EXPLORE_TOKENS = 6_000_000
 
 
 def _family_used() -> int:

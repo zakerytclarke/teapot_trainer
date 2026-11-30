@@ -58,7 +58,7 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     assert config.eval_every_tokens == EVAL_EVERY_TOKENS == 20_000_000
 
     phase = config.phases[0]
-    assert phase.token_budget == TOKEN_BUDGET == 200_000_000
+    assert phase.token_budget == TOKEN_BUDGET == 300_000_000
     assert phase.lr == 3e-4
     assert phase.checkpoint.every_tokens == 20_000_000
     assert phase.compile is False
@@ -112,7 +112,7 @@ def test_clean_sft_from_63b_base_not_sft_or_dcbbef():
     )
     assert SUMMARIZE_TOKENS == 8_000_000
     assert REWRITE_TOKENS == 4_000_000
-    assert EXPLORE_TOKENS == 4_000_000
+    assert EXPLORE_TOKENS == 6_000_000
     assert FINEWEB_TOKENS == 12_000_000
     assert HOTPOT_TOKENS == 17_000_000
     assert HARDNEG_TOKENS == 2_000_000
@@ -328,6 +328,14 @@ def test_explore_filters_near_copy_gold_and_adds_system():
         "output": "The cat sat on the mat and looked around.",
     }
     assert format_explore_rewrite(near) is None
+    mid = {
+        "instruction": "Rewrite this sentence.",
+        "input": "The quarterly report shows revenue growth in Europe and Asia.",
+        "output": "Revenue grew in Europe and Asia this quarter.",
+    }
+    from teapottrainer.metrics import token_f1 as _tf1
+    assert 0.35 <= _tf1(mid["output"], mid["input"]) < 0.80
+    assert format_explore_rewrite(mid) is None
     kept_eval = format_explore_rewrite_eval(near)
     assert kept_eval is not None
     prompt, _ = kept_eval[-1]

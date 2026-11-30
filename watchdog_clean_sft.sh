@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # 5-try watchdog for clean 63B SFT. Does not launch train.py / chat-first / c361db.
+# New log so 9d0312's finished VAL_REPORT sft_end is not mistaken for this run.
 set -u
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONUNBUFFERED=1
 unset TORCH_COMPILE
-LOG=logs/clean_sft.log
-TRAIN_PID_FILE=logs/clean_sft.pid
-WATCHDOG_PID_FILE=logs/clean_sft.watchdog.pid
+LOG=logs/clean_sft_long.log
+TRAIN_PID_FILE=logs/clean_sft_long.pid
+WATCHDOG_PID_FILE=logs/clean_sft_long.watchdog.pid
 PYTHON=/home/zclarke/ml_env/bin/python3
 mkdir -p logs
 echo $$ > "$WATCHDOG_PID_FILE"
@@ -25,6 +26,11 @@ while [ "$attempt" -le "$MAX" ]; do
   set -e
   echo "[watchdog] train exited ${status} attempt ${attempt}/${MAX} $(date --iso-8601=seconds)" | tee -a "$LOG"
   if [ "$status" -eq 0 ]; then
+    exit 0
+  fi
+  # 9d0312 finished train+eval then SIGABRT (134) on teardown; do not fresh-restart.
+  if grep -q "VAL_REPORT  sft_end" "$LOG" && grep -q "Saved final weights" "$LOG"; then
+    echo "[watchdog] train finished; not retrying teardown crash ${status}" | tee -a "$LOG"
     exit 0
   fi
   attempt=$((attempt + 1))
