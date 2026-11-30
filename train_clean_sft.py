@@ -1,15 +1,12 @@
-"""Clean 63B SFT SynthQA-style continuation from c38200 40M best.
+"""Clean 63B SFT low-LR continuation from 2caea0 10M SynthQA-F1 best.
 
-Do not edit train.py. r=1 only. Peak lr 5e-5 (short 2% warmup, cosine to 10%
-of peak). Sharply cut SynthQA unans/abstain so answerable abstain can fall
-toward 0.05; keep enough unans for ~0.3+ unanswerable abstain. Upweight
-SynthQA answerable and teapot-chat. Keep writing/UltraChat so rewrite and
-summarize do not regress. Best checkpoint is SynthQA answerable F1 first,
-with copy FLAG, writing abstain, and SQuAD F1 ~0.62 as hard gates. SQuAD
-uses the 2191bc probe formatters. No tools. SynthQA json is trained (eval
-scores it); apology/unable-to-answer golds are unans, not answerable.
-Every example fits in 2048. Shortfall from caps goes to UltraChat. Embedder
-frozen.
+Do not edit train.py. r=1 only. Peak lr 2e-5 (short 2% warmup, cosine to 10%
+of peak). SynthQA unans and QnA abstain weight roughly halved vs 2caea0.
+Freed abstain tokens go to SynthQA answerable. Eval every 5M. Best checkpoint
+is SynthQA answerable F1 first, with copy FLAG, writing abstain, and SQuAD
+F1 ~0.62 as hard gates. Keep writing/UltraChat. SynthQA json is trained;
+apology/unable-to-answer golds are unans, not answerable. Every example fits
+in 2048. Shortfall from caps goes to UltraChat. Embedder frozen.
 """
 
 from __future__ import annotations
@@ -77,13 +74,13 @@ from teapottrainer.formatting import (
 from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.trainer import _unwrap, take_mixture_sample as _take_mixture_sample_orig
 
-# c38200 80M combined 0.691 dipped vs 40M 0.693. Continue from that best at
-# 5e-5. Select sft_best_combined by SynthQA answerable F1, not combined.
-# Seed so a worse SynthQA F1 cannot overwrite the 40M checkpoint.
-INIT_FROM = "runs/teapot-SmolLM2-135M-c38200/checkpoints/sft_best_combined"
+# 2caea0 20M/30M rebound (F1 0.321/0.310, abstain 0.239/0.264). Continue from
+# the 10M SynthQA-F1 best at 2e-5. Select sft_best_combined by SynthQA
+# answerable F1. Seed so a worse F1 cannot overwrite 0.382.
+INIT_FROM = "runs/teapot-SmolLM2-135M-2caea0/checkpoints/sft_best_combined"
 TOKEN_BUDGET = 80_000_000
-PEAK_LR = 5e-5
-PRIOR_BEST_SYNTHQA_F1 = 0.3339069733430955  # c38200 40M; do not save a worse SynthQA F1
+PEAK_LR = 2e-5
+PRIOR_BEST_SYNTHQA_F1 = 0.38218587861532205  # 2caea0 10M; do not save a worse SynthQA F1
 SQUAD_F1_FLOOR = 0.62
 PUBLISHED_SYNTHQA_F1 = 0.387
 SEQ_LEN = 2048
@@ -95,7 +92,7 @@ HOLDOUT_DIR = Path("logs/eval_holdouts")
 EVAL_TABLE_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/clean-63b-sft-eval-table.md"
 )
-EVAL_EVERY_TOKENS = 10_000_000  # 12.5% of 80M; harvest SynthQA F1 every 10–20M
+EVAL_EVERY_TOKENS = 5_000_000  # short evals; harvest SynthQA F1 every 5M
 
 AGENT_SYSTEM = (
     "You are a helpful assistant. Answer in a short full sentence using only "
@@ -192,6 +189,23 @@ def set_reasoning_effort_synthqa_noleak_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_synthqa_noleak_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    n_params = sum(param.numel() for param in embedder.parameters())
+    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+
+
+def set_reasoning_effort_synthqa_lowlr_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume 2caea0."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_synthqa_lowlr_r1(model, phase: str) -> None:
     """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_clean_embedder_frozen", False):
@@ -758,18 +772,16 @@ REWRITE_EVAL = REWRITE_FIT.formatted(format_ultrachat_fit, role="eval_cached")
 EXPLORE_EVAL = EXPLORE_REWRITE.formatted(format_explore_rewrite_eval, role="eval_cached")
 ULTRACHAT_EVAL_CACHED = ULTRACHAT_EVAL.formatted(format_ultrachat_fit, role="eval_cached")
 
-# c38200 40M SynthQA F1 0.334 is a false-refusal wash (ans abstain 0.259 vs
-# probe 0.015). Cut SynthQA unans/contrast/hard-neg sharply; keep a thin SQuAD
-# unans floor so unans abstain can stay ~0.3+. Pay for +SynthQA ans and
-# +teapot-chat from FineWeb/Hotpot/SQuAD unans, not from writing/UltraChat.
-SYNTHQA_ANS_TOKENS = 16_000_000
-SYNTHQA_UNANS_TOKENS = 400_000
-SYNTHQA_CONTRAST_TOKENS = 100_000
-HARDNEG_SQUAD_TOKENS = 100_000
-HARDNEG_HOTPOT_TOKENS = 100_000
+# 2caea0 30M rebound: halve SynthQA unans and QnA abstain vs 4.4% mix.
+# Freed 750k goes to SynthQA answerable.
+SYNTHQA_ANS_TOKENS = 16_750_000
+SYNTHQA_UNANS_TOKENS = 200_000
+SYNTHQA_CONTRAST_TOKENS = 50_000
+HARDNEG_SQUAD_TOKENS = 50_000
+HARDNEG_HOTPOT_TOKENS = 50_000
 HARDNEG_TOKENS = HARDNEG_SQUAD_TOKENS + HARDNEG_HOTPOT_TOKENS
 SQUAD_ANS_TOKENS = 10_400_000
-SQUAD_UNANS_TOKENS = 800_000
+SQUAD_UNANS_TOKENS = 400_000
 HOTPOT_TOKENS = 6_000_000
 TEAPOT_TOKENS = 8_000_000
 FINEWEB_TOKENS = 2_000_000
@@ -1870,7 +1882,7 @@ def build_config() -> TrainingConfig:
         lr=PEAK_LR,
         compile=False,
         checkpoint=checkpoints,
-        before_batch=[set_reasoning_effort_synthqa_noleak_r1, freeze_embedder_synthqa_noleak_r1],
+        before_batch=[set_reasoning_effort_synthqa_lowlr_r1, freeze_embedder_synthqa_lowlr_r1],
         fork=False,
         task_eval=False,
         eval_during=True,
