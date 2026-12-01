@@ -3,8 +3,8 @@
 Same tokenizer and 40/15/15/10/10/10 mix as the 66B 2191bc pretrain
 (pretrain_63000018944tok). h=160, 18 layers, GQA 5/1, SwiGLU 1280 so FFN
 params (11.06M) exceed tied embeddings (7.86M). Total 20.04M. Overtrain to
-8.4B tokens (~419 tok/param) so pretrain plus 20% SQuAD/teapot-chat/SynthQA
-probes finish around 7:00–7:30 AM ET Dec 1. No Hugging Face publish.
+7.0B tokens (~349 tok/param) so pretrain plus 20% SQuAD/teapot-chat/SynthQA
+probes finish around 7:30 AM ET Dec 1 at ~205k live tok/s. No Hugging Face publish.
 Do not edit train.py.
 """
 
@@ -59,7 +59,7 @@ LM_PARAMS = llama_parameter_count(SMOLLM_VOCAB_SIZE, HIDDEN, LAYERS, HEADS, KV_H
 EMBED_PARAMS = SMOLLM_VOCAB_SIZE * HIDDEN
 FFN_PARAMS = LAYERS * 3 * HIDDEN * FF
 ATTN_PARAMS = LAYERS * (HIDDEN * HIDDEN + 2 * HIDDEN * KV_HEADS * (HIDDEN // HEADS) + HIDDEN * HIDDEN)
-TOKEN_BUDGET = 8_400_000_000
+TOKEN_BUDGET = 7_000_000_000
 SFT_TOKENS = 2_000_000
 SQUAD_ANS_TOKENS = 600_000
 SQUAD_UNANS_TOKENS = 200_000
@@ -329,7 +329,7 @@ def main():
     print(f"Run directory: {trainer.output_dir}", flush=True)
     print(f"Deadline 07:30 ET 2026-12-01. No Hub publish.", flush=True)
     now = datetime.now(ET)
-    for speed in (270_000, 250_000, 230_000):
+    for speed in (220_000, 205_000, 190_000):
         hours = TOKEN_BUDGET / speed / 3600
         eta = now + timedelta(hours=hours + 1.0)
         print(
