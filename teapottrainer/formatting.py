@@ -55,19 +55,27 @@ def rewrite_missing_tools_claim(answer: str, tools: str) -> str:
 
 
 def render_prompt(messages: list[dict]) -> str:
-    """Format role messages up through the assistant prefix for the active format."""
+    """Format role messages up through the assistant prefix for the active format.
+
+    ``tool`` messages keep their own turn when the format has one. Other formats
+    get them as a ``Tool result:`` user turn, the Hermes surface.
+    """
+    fmt = current_chat_format()
     cleaned = []
     for message in messages:
         role = str(message.get("role") or "").lower()
         content = message.get("content")
-        if role not in {"system", "user", "assistant"} or not isinstance(content, str):
+        if role not in {"system", "user", "assistant", "tool"} or not isinstance(content, str):
             continue
         content = content.strip()
-        if content:
-            cleaned.append({"role": role, "content": content})
+        if not content:
+            continue
+        if role == "tool" and not fmt.tool_role:
+            role, content = "user", f"Tool result:\n{content}"
+        cleaned.append({"role": role, "content": content})
     if not cleaned:
         return ""
-    return current_chat_format().render(cleaned, add_generation_prompt=True)
+    return fmt.render(cleaned, add_generation_prompt=True)
 
 
 def _rag_prompt(context: str, question: str, system: str = RAG_SYSTEM) -> str:

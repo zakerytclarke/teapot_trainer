@@ -11,6 +11,7 @@ including that model's default system line.
 
 from __future__ import annotations
 
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ class ChatFormat:
     # Appended after a supervised answer when this string is already one vocab token.
     stop_token: str | None = None
     description: str = ""
+    # The template writes any role verbatim, so ``tool`` messages keep their own turn.
+    tool_role: bool = False
 
     def render(self, messages: list[dict], add_generation_prompt: bool = True) -> str:
         rendered, _ = render_jinja_template(
@@ -194,12 +197,14 @@ CHAT_FORMATS: dict[str, ChatFormat] = {
         _CHATML,
         stop_token="<|im_end|>",
         description="ChatML, the SmolLM-Instruct template. SmolLM2 already has these tokens.",
+        tool_role=True,
     ),
     "smollm": ChatFormat(
         "smollm",
         _SMOLLM,
         stop_token="<|im_end|>",
         description="SmolLM2-Instruct, including its default system line.",
+        tool_role=True,
     ),
     "llama2": ChatFormat(
         "llama2",
@@ -290,10 +295,28 @@ def use_chat_format(name: str | None):
         pop_chat_format(token)
 
 
+_SINGLE_TOKEN_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
 def single_token_id(tokenizer, text: str | None) -> int | None:
-    """Return the id of ``text`` when the tokenizer stores it as one token."""
+    """Return the id of ``text`` when the tokenizer stores it as one token.
+
+    Cached per tokenizer object and vocab size: ``get_vocab`` copies the whole
+    vocabulary, and this runs once per encoded example.
+    """
     if not text or tokenizer is None or not hasattr(tokenizer, "convert_tokens_to_ids"):
         return None
+    try:
+        per_tokenizer = _SINGLE_TOKEN_CACHE.setdefault(tokenizer, {})
+        key = (len(tokenizer), text)
+    except TypeError:
+        return _single_token_id(tokenizer, text)
+    if key not in per_tokenizer:
+        per_tokenizer[key] = _single_token_id(tokenizer, text)
+    return per_tokenizer[key]
+
+
+def _single_token_id(tokenizer, text: str) -> int | None:
     token_id = tokenizer.convert_tokens_to_ids(text)
     if not isinstance(token_id, int):
         return None
