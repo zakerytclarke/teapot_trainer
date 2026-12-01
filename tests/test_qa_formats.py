@@ -384,22 +384,42 @@ def test_selection_gates_on_dev_refusals_and_reasoning_floors():
         return out
 
     base = flat(0.40, 0.05, 0.70, 0.50)
-    assert q.selection(flat(0.45, 0.05, 0.70, 0.50), base, stage=1) == (pytest.approx(0.45), "ok")
-    assert q.selection(flat(0.50, 0.20, 0.70, 0.50), base, stage=1)[0] is None
-    assert q.selection(flat(0.50, 0.05, 0.30, 0.50), base, stage=1)[0] is None
-    assert q.selection(flat(0.50, 0.05, 0.70, 0.45), base, stage=1)[0] is None
+    assert q.selection(flat(0.45, 0.05, 0.70, 0.50), base, stage=1, arm="fresh") == (pytest.approx(0.45), "ok")
+    assert q.selection(flat(0.50, 0.20, 0.70, 0.50), base, stage=1, arm="fresh")[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.30, 0.50), base, stage=1, arm="fresh")[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.70, 0.45), base, stage=1, arm="fresh")[0] is None
 
     stage1_best = flat(0.50, 0.05, 0.70, 0.50)
-    assert q.selection(flat(0.385, 0.05, 0.70, 0.50), base, stage=1)[0] is not None
-    assert q.selection(flat(0.485, 0.05, 0.70, 0.50), stage1_best, stage=2)[0] is None
-    assert q.selection(flat(0.50, 0.05, 0.70, 0.50), stage1_best, stage=2)[0] is not None
+    assert q.selection(flat(0.385, 0.05, 0.70, 0.50), base, stage=1, arm="fresh")[0] is not None
+    assert q.selection(flat(0.485, 0.05, 0.70, 0.50), stage1_best, stage=2, arm="fresh")[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.70, 0.50), stage1_best, stage=2, arm="fresh")[0] is not None
     echoing = flat(0.50, 0.05, 0.70, 0.50)
     for fmt in CONTEXT_FORMATS:
         stage1_best[f"synthqa_dev/{fmt}/echo_rate"] = 0.01
         echoing[f"synthqa_dev/{fmt}/echo_rate"] = 0.05
-    assert "echo_rate" in q.selection(echoing, stage1_best, stage=2)[1]
+    assert "echo_rate" in q.selection(echoing, stage1_best, stage=2, arm="fresh")[1]
     refusing = dict(flat(0.50, 0.05, 0.70, 0.50), **{"smoltalk/smol-rewrite/train/writing_abstain": 0.02})
-    assert q.selection(refusing, stage1_best, stage=2) == (None, "writing abstain flagged")
+    assert q.selection(refusing, stage1_best, stage=2, arm="fresh") == (None, "writing abstain flagged")
+
+
+
+def test_continue_arm_selects_on_clean_families_and_guards_dev():
+    def flat(squad, hotpot, squad_refusal=0.05, dev_f1=0.95, dev_refusal=0.0):
+        out = {}
+        for fmt in CONTEXT_FORMATS:
+            out[f"squad/{fmt}/answerable_f1"] = squad
+            out[f"squad/{fmt}/false_refusal"] = squad_refusal
+            out[f"squad/{fmt}/unanswerable_abstain"] = 0.70
+            out[f"hotpot/{fmt}/answerable_f1"] = hotpot
+            out[f"synthqa_dev/{fmt}/answerable_f1"] = dev_f1
+            out[f"synthqa_dev/{fmt}/false_refusal"] = dev_refusal
+        return out
+
+    base = flat(0.60, 0.40)
+    assert q.selection(flat(0.70, 0.50), base, stage=1, arm="continue") == (pytest.approx(0.60), "ok")
+    assert q.selection(flat(0.70, 0.50, squad_refusal=0.20), base, stage=1, arm="continue")[0] is None
+    assert "synthqa_dev answerable_f1" in q.selection(flat(0.70, 0.50, dev_f1=0.90), base, stage=1, arm="continue")[1]
+    assert "synthqa_dev false_refusal" in q.selection(flat(0.70, 0.50, dev_refusal=0.05), base, stage=1, arm="continue")[1]
 
 
 def test_stage2_puts_every_writing_instruction_in_the_user_turn(monkeypatch):

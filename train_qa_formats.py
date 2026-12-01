@@ -705,13 +705,27 @@ def format_mean(flat: dict[str, float], family: str, metric: str) -> float | Non
 
 
 # Selection is on dev only. Floors keep a dev gain from costing refusals or reasoning.
-DEV_FALSE_REFUSAL_MAX = 0.10
-DEV_UNANS_ABSTAIN_MIN = 0.55
+# 6a73e9-2m trained on every SynthQA train context, so on the dev split it scores
+# 0.96 F1 with no false refusals: memorized, not a selection signal. The continue arm
+# selects on the clean SQuAD and Hotpot validation sets and keeps dev as a forgetting
+# guard; the fresh arm, which never saw the dev contexts, selects on dev.
+SELECT_FAMILIES = {"continue": ("squad", "hotpot"), "fresh": ("synthqa_dev",)}
+GATE_FAMILY = {"continue": "squad", "fresh": "synthqa_dev"}
+FALSE_REFUSAL_MAX = 0.10
+UNANS_ABSTAIN_MIN = 0.55
 # (family, metric, allowed change vs baseline, +1 = may not fall more than slack, -1 = may not rise more than slack)
-STAGE1_FLOORS = (
-    ("hotpot", "answerable_f1", 0.02, 1),
-    ("squad", "answerable_f1", 0.02, 1),
-)
+STAGE1_FLOORS = {
+    "continue": (
+        ("hotpot", "answerable_f1", 0.02, 1),
+        ("squad", "answerable_f1", 0.02, 1),
+        ("synthqa_dev", "answerable_f1", 0.03, 1),
+        ("synthqa_dev", "false_refusal", 0.03, -1),
+    ),
+    "fresh": (
+        ("hotpot", "answerable_f1", 0.02, 1),
+        ("squad", "answerable_f1", 0.02, 1),
+    ),
+}
 # Stage 2 compares against the stage-1 best (scored into the baseline file) and is stricter.
 STAGE2_FLOORS = (
     ("synthqa_dev", "answerable_f1", 0.01, 1),
@@ -723,19 +737,23 @@ STAGE2_FLOORS = (
 )
 
 
-def selection(flat: dict[str, float], baseline: dict[str, float] | None, stage: int | None = None) -> tuple[float | None, str]:
+def selection(
+    flat: dict[str, float], baseline: dict[str, float] | None, stage: int | None = None, arm: str | None = None
+) -> tuple[float | None, str]:
     stage = STAGE if stage is None else stage
-    dev_f1 = format_mean(flat, "synthqa_dev", "answerable_f1")
-    if dev_f1 is None:
-        return None, "no dev F1"
-    refusal = format_mean(flat, "synthqa_dev", "false_refusal") or 0.0
-    abstain = format_mean(flat, "synthqa_dev", "unanswerable_abstain")
-    if refusal > DEV_FALSE_REFUSAL_MAX:
-        return None, f"dev false refusal {refusal:.3f} > {DEV_FALSE_REFUSAL_MAX}"
-    if abstain is not None and abstain < DEV_UNANS_ABSTAIN_MIN:
-        return None, f"dev unanswerable abstain {abstain:.3f} < {DEV_UNANS_ABSTAIN_MIN}"
+    arm = ARM if arm is None else arm
+    scores = [format_mean(flat, family, "answerable_f1") for family in SELECT_FAMILIES[arm]]
+    if any(v is None for v in scores):
+        return None, "no selection F1"
+    gate = GATE_FAMILY[arm]
+    refusal = format_mean(flat, gate, "false_refusal") or 0.0
+    abstain = format_mean(flat, gate, "unanswerable_abstain")
+    if refusal > FALSE_REFUSAL_MAX:
+        return None, f"{gate} false refusal {refusal:.3f} > {FALSE_REFUSAL_MAX}"
+    if abstain is not None and abstain < UNANS_ABSTAIN_MIN:
+        return None, f"{gate} unanswerable abstain {abstain:.3f} < {UNANS_ABSTAIN_MIN}"
     if baseline:
-        for family, metric, slack, direction in STAGE2_FLOORS if stage >= 2 else STAGE1_FLOORS:
+        for family, metric, slack, direction in STAGE2_FLOORS if stage >= 2 else STAGE1_FLOORS[arm]:
             now, base = format_mean(flat, family, metric), format_mean(baseline, family, metric)
             if now is None or base is None:
                 continue
@@ -748,7 +766,7 @@ def selection(flat: dict[str, float], baseline: dict[str, float] | None, stage: 
             return None, "writing abstain flagged"
         if clean.explore_copy_flagged(flat):
             return None, "Explore copy flagged"
-    return dev_f1, "ok"
+    return sum(scores) / len(scores), "ok"
 
 
 def qa_metrics(model, tokenizer, device, cap: int = 400, include_test: bool = False) -> dict[str, float]:
