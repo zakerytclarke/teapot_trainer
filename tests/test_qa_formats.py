@@ -1,0 +1,385 @@
+"""Three context formats, the QnA row rules and the per-format eval scorer. CPU only."""
+
+from collections import Counter
+
+import pytest
+
+import train_qa_formats as q
+from teapottrainer.chat_formats import _SMOLLM, use_chat_format
+from teapottrainer.formatting import ABSTAIN_TEXT, render_prompt
+from teapottrainer.metrics import is_abstention, token_f1
+from teapottrainer.qa_formats import (
+    CONTEXT_FORMATS,
+    answer_chunk_index,
+    balance_copies,
+    boolean_label,
+    boolean_template,
+    canonical_label,
+    document_chunks,
+    echoes_question,
+    group_chunks,
+    in_group_holdout,
+    looks_json,
+    noisy_question,
+    pick_format,
+    qa_messages,
+    snippet_chunks,
+    split_paragraphs,
+    synthqa_row_kind,
+)
+
+DOC = (
+    "**Job Title: Barista**\n\n"
+    "The cafe is on Main Street and opens at 7 a.m.\n\n"
+    "**Pay:**\n\n"
+    "The hourly wage is $18.\n\n"
+    "**Benefits:**\n\n"
+    "Staff get free coffee and two weeks of paid leave."
+)
+
+
+@pytest.fixture
+def smollm():
+    with use_chat_format("smollm") as fmt:
+        yield fmt
+
+
+@pytest.fixture
+def char_fit(monkeypatch):
+    """Character-count stand-in for the tokenizer fit check."""
+    monkeypatch.setattr(q.clean, "_fits", lambda p, a: bool(p.strip()) and bool(a.strip()) and (len(p) + len(a)) // 3 < 2048)
+    monkeypatch.setattr(q, "_SYNTHQA_TRAIN_DOCS", ["Other shop.\n\nThe bakery opens at 6 a.m."])
+    monkeypatch.setattr(q, "_SYNTHQA_COUNTS", {"yn": {"Yes": 30, "No": 10}, "tf": {"TRUE": 10, "FALSE": 10}})
+
+
+def _synth_row(question, answer, kind, context=DOC):
+    return {"context": context, "question": question, "answer": answer, "type": kind}
+
+
+def _train_side_doc():
+    for i in range(200):
+        doc = DOC + f"\n\nRef {i}."
+        if not q.synthqa_is_dev(doc):
+            return doc
+    raise AssertionError("no train-side doc")
+
+
+def _dev_doc():
+    for i in range(200):
+        doc = DOC + f"\n\nRef {i}."
+        if q.synthqa_is_dev(doc):
+            return doc
+    raise AssertionError("no dev doc")
+
+
+# --- shapes and rendering ---------------------------------------------------
+
+
+def test_three_shapes():
+    chunks = ["Chunk one.", "Chunk two."]
+    tool = qa_messages("SYS", chunks, "Q?", "tool")
+    assert [m["role"] for m in tool] == ["system", "tool", "tool", "user"]
+    assert tool[-1]["content"] == "Q?"
+    separate = qa_messages("SYS", chunks, "Q?", "separate")
+    assert [m["role"] for m in separate] == ["system", "user", "user"]
+    assert separate[1]["content"] == "Context:\nChunk one.\n\nChunk two." and separate[2]["content"] == "Q?"
+    inline = qa_messages("SYS", chunks, "Q?", "inline")
+    assert [m["role"] for m in inline] == ["system", "user"]
+    assert inline[1]["content"] == "Context:\nChunk one.\n\nChunk two.\n\nQuestion: Q?"
+    assert [m["role"] for m in qa_messages("SYS", [], "Q?", "tool")] == ["system", "user"]
+    with pytest.raises(ValueError):
+        qa_messages("SYS", chunks, "Q?", "xml")
+
+
+def test_smollm_renders_tool_turns_verbatim(smollm):
+    prompt = render_prompt(qa_messages("SYS", ["A.", "B."], "Q?", "tool"))
+    assert prompt == (
+        "<|im_start|>system\nSYS<|im_end|>\n"
+        "<|im_start|>tool\nA.<|im_end|>\n"
+        "<|im_start|>tool\nB.<|im_end|>\n"
+        "<|im_start|>user\nQ?<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def test_formats_without_tool_role_get_tool_result_user_turns():
+    with use_chat_format("plain"):
+        prompt = render_prompt(qa_messages("SYS", ["A."], "Q?", "tool"))
+    assert "User: Tool result:\nA." in prompt and prompt.endswith("Assistant:\n")
+
+
+def test_smollm_template_matches_teapot1_hub_template():
+    transformers = pytest.importorskip("transformers")
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("teapotai/teapot1", revision="sft-6a73e9-2m")
+    except Exception:
+        pytest.skip("teapot1 tokenizer not cached")
+    messages = qa_messages("SYS", ["A.", "B."], "Q?", "tool")
+    with use_chat_format("smollm"):
+        ours = render_prompt(messages)
+    assert tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True) == ours
+    assert tok.chat_template == _SMOLLM
+
+
+def test_tool_turns_are_masked_in_the_loss(smollm):
+    transformers = pytest.importorskip("transformers")
+    from teapottrainer.datasets import encode_pair
+
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M")
+    except Exception:
+        pytest.skip("SmolLM2 tokenizer not cached")
+    prompt = render_prompt(qa_messages("SYS", ["The wage is $18."], "What is the wage?", "tool"))
+    encoded = encode_pair(tok, prompt, "The wage is $18.", 2048)
+    supervised = tok.decode([t for t, label in zip(encoded["input_ids"], encoded["labels"]) if label != -100])
+    assert supervised == "The wage is $18.<|im_end|>"
+
+
+# --- chunking ---------------------------------------------------------------
+
+
+def test_headings_stay_with_their_body_and_chunks_respect_the_cap():
+    paragraphs = split_paragraphs(DOC)
+    assert paragraphs[0].startswith("**Job Title: Barista**\nThe cafe")
+    assert any(p.startswith("**Pay:**\nThe hourly wage") for p in paragraphs)
+    chunks = document_chunks(DOC, max_chars=80)
+    assert len(chunks) >= 3 and all(len(c) <= 80 or "\n\n" not in c for c in chunks)
+    assert "".join(chunks).replace("\n", "") == "".join(paragraphs).replace("\n", "")
+    assert group_chunks(["x" * 500], max_chars=10) == ["x" * 500]
+
+
+def test_snippet_contexts_split_on_lines():
+    context = "Snippet one about tea.\nSnippet two about water.\nSnippet three."
+    assert snippet_chunks(context, max_chars=30) == ["Snippet one about tea.", "Snippet two about water.", "Snippet three."]
+    assert snippet_chunks(context, max_chars=1000) == [context]
+
+
+def test_answer_chunk_index_needs_a_unique_hit():
+    chunks = ["The wage is $18.", "Open at 7 a.m.", "Free coffee."]
+    assert answer_chunk_index(chunks, "$18") == 0
+    assert answer_chunk_index(chunks + ["Also $18."], "$18") is None
+    assert answer_chunk_index(chunks, "tea") is None
+
+
+# --- question noise, echo, JSON -------------------------------------------
+
+
+def test_question_noise_rate_and_determinism():
+    keys = [f"k{i}" for i in range(2000)]
+    question = "What is the hourly wage for the barista position?"
+    changed = sum(noisy_question(question, key) != question for key in keys)
+    assert 0.15 < changed / len(keys) < 0.25
+    assert all(noisy_question(question, key) == noisy_question(question, key) for key in keys[:50])
+    assert noisy_question(question, "k", rate=0.0) == question
+
+
+def test_echo_detection():
+    assert echoes_question("What is Gustav's last name?", "What is Gustav's last name?")
+    assert echoes_question("Waht is the temperature to brew green tea at?", "Waht is the temperature to brew green tea?")
+    assert echoes_question("can dogs eat grapes", "Can dogs eat grapes? While some dogs can eat grapes, others cannot.")
+    assert not echoes_question("What is the monthly fee?", "The monthly fee is $10.")
+    assert not echoes_question("And on mars?", "Can you please clarify what you'd like to know about Mars?")
+    assert not echoes_question("hi", "Hi, how can I help?")
+
+
+def test_json_detection():
+    assert looks_json('{"Best Bagels": ["B bagels"]}')
+    assert looks_json('[{"price": 6}]')
+    assert looks_json('Here: {apparel: ["mat"]}')
+    assert not looks_json("The wage is $18.")
+
+
+# --- booleans ---------------------------------------------------------------
+
+
+def test_boolean_labels_and_templates():
+    assert boolean_label("FALSE") == "false" and boolean_label("Yes.") == "yes"
+    assert boolean_label("No, it should not be taken with Advil.") is None
+    assert boolean_label("No, it should not.", allow_explanation=True) == "no"
+    assert boolean_template("True or False: The wage is $18.") == "tf"
+    assert boolean_template("Is the wage $18? (Yes/No)") == "yn"
+    assert canonical_label("true", "tf") == "TRUE" and canonical_label("false", "yn") == "No"
+
+
+def test_balance_copies_equalizes_labels():
+    counts = {"Yes": 300, "No": 100}
+    emitted = Counter()
+    for i in range(300):
+        emitted["Yes"] += balance_copies("Yes", counts, f"y{i}")
+    for i in range(100):
+        emitted["No"] += balance_copies("No", counts, f"n{i}")
+    assert emitted["Yes"] == 300 and emitted["No"] == 300
+    odd = sum(balance_copies("No", {"Yes": 250, "No": 100}, f"n{i}") for i in range(1000))
+    assert 2300 < odd < 2700
+
+
+# --- SynthQA row rules ------------------------------------------------------
+
+
+def test_synthqa_row_kind():
+    assert synthqa_row_kind(_synth_row("List the perks in json.", '{"perks": []}', "json")) is None
+    assert synthqa_row_kind(_synth_row("Give perks in JSON format", "Coffee", "extraction")) is None
+    assert synthqa_row_kind(_synth_row("Perks?", '{"perks": ["coffee"]}', "boolean")) is None
+    assert synthqa_row_kind(_synth_row("Wage?", "Sorry, I am unable to answer this.", "extraction")) == "unanswerable"
+    assert synthqa_row_kind(_synth_row("Wage?", "", "qa")) == "unanswerable"
+    assert synthqa_row_kind(_synth_row("Is it $18? (Yes/No)", "Yes", "boolean")) == "boolean"
+    assert synthqa_row_kind(_synth_row("Can I bring a dog?", "No, dogs are not allowed in the cafe.", "boolean")) == "qa"
+    assert synthqa_row_kind(_synth_row("Extract the wage.", "$18", "extraction")) == "extraction"
+    long_gold = "The hourly wage offered for the barista position at the cafe is $18."
+    assert synthqa_row_kind(_synth_row("Extract the wage.", long_gold, "extraction")) is None
+    assert synthqa_row_kind(_synth_row("What does the job pay?", long_gold, "extraction")) == "qa"
+
+
+def test_answerable_rows_come_out_in_all_three_formats(char_fit, smollm):
+    row = _synth_row("What is the hourly wage?", "The hourly wage is $18.", "qa", _train_side_doc())
+    pairs = q.format_synthqa_answerable_fmt(row)
+    assert len(pairs) == 3
+    shapes = {("tool" if "<|im_start|>tool" in p else "separate" if p.count("<|im_start|>user") == 2 else "inline") for p, _ in pairs}
+    assert shapes == set(CONTEXT_FORMATS)
+    assert all(answer == "The hourly wage is $18." for _, answer in pairs)
+
+
+def test_dev_contexts_never_reach_training(char_fit, smollm):
+    row = _synth_row("What is the hourly wage?", "The hourly wage is $18.", "qa", _dev_doc())
+    assert q.format_synthqa_answerable_fmt(row) is None
+    assert q.format_synthqa_boolean_fmt(_synth_row("Is it $18? (Yes/No)", "Yes", "boolean", _dev_doc())) is None
+    assert q.format_synthqa_unanswerable_fmt(_synth_row("Tips?", "", "unanswerable", _dev_doc())) is None
+    assert all(not q.synthqa_is_dev(doc) for doc in q._SYNTHQA_TRAIN_DOCS)
+
+
+def test_echoing_golds_are_dropped(char_fit, smollm):
+    row = _synth_row("What is the hourly wage?", "What is the hourly wage? It is $18.", "qa", _train_side_doc())
+    assert q.format_synthqa_answerable_fmt(row) is None
+
+
+def test_boolean_minority_label_is_resampled(char_fit, smollm):
+    doc = _train_side_doc()
+    no_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "no", "boolean", doc)) or []) for i in range(60)]
+    yes_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or []) for i in range(60)]
+    assert sum(yes_copies) == 60 and sum(no_copies) == 180
+    pairs = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "true", "boolean", doc))
+    assert [answer for _, answer in pairs] == ["TRUE"]
+
+
+def test_chunk_removed_near_miss_drops_the_answer(char_fit, smollm):
+    filler = " ".join(["The cafe roasts its own beans every morning."] * 18)
+    long_doc = f"{filler}\n\nThe hourly wage is $18.\n\n{filler}\n\n{filler}"
+    assert len(document_chunks(long_doc)) >= 3 and not q.synthqa_is_dev(long_doc)
+    row = _synth_row("Extract the hourly wage.", "$18", "extraction", long_doc)
+    pairs = q.format_synthqa_unanswerable_fmt(row)
+    assert pairs and pairs[0][1] == ABSTAIN_TEXT
+    assert "$18" not in pairs[0][0]
+    assert q.format_synthqa_unanswerable_fmt(_synth_row("Extract the cafe name.", "Main Street", "extraction", "Main Street.")) is None
+
+
+def test_squad_unanswerable_stays_gold_only(char_fit, smollm, monkeypatch):
+    monkeypatch.setattr(q.clean, "_index_squad", lambda: None)
+    monkeypatch.setattr(q.clean, "_SQUAD_BY_TITLE", {"Tea": ["Tea came from China.", "Green tea is brewed at 80C."]})
+    row = {"title": "Tea", "context": "Tea came from China.", "question": "What temperature is green tea brewed at?", "answers": {"text": []}}
+    (prompt, answer), = q.format_squad_unanswerable_fmt(row)
+    assert answer == ABSTAIN_TEXT and "80C" not in prompt
+    short = {"title": "Tea", "context": "Tea came from China.", "question": "Where did tea come from?", "answers": {"text": ["China"]}}
+    (prompt, answer), = q.format_squad_short_fmt(short)
+    assert answer == "China" and "Where did tea come from?".lower()[:8] in prompt.lower()
+
+
+def test_hotpot_keeps_every_supporting_paragraph(char_fit, smollm):
+    row = {
+        "question": "Were Ed Wood and Scott Derrickson of the same nationality?",
+        "answer": "yes",
+        "context": {
+            "title": ["Ed Wood", "Scott Derrickson", "Doctor Strange"],
+            "sentences": [["Ed Wood was an American filmmaker."], ["Scott Derrickson is an American director."], ["A 2016 film."]],
+        },
+        "supporting_facts": {"title": ["Ed Wood", "Scott Derrickson"], "sent_id": [0, 0]},
+    }
+    pairs = q.format_hotpot_fmt(row)
+    assert len(pairs) == 2 and {answer for _, answer in pairs} == {"Yes"}
+    assert all("Ed Wood\n" in p and "Scott Derrickson\n" in p for p, _ in pairs)
+
+
+def test_teapot_holdout_is_grouped_by_query():
+    queries = [f"what is teapot {i}" for i in range(500)]
+    held = {qq for qq in queries if q.teapot_is_holdout(qq)}
+    assert 25 < len(held) < 80
+    assert all(q.teapot_is_holdout(qq.upper() + "?") == (qq in held) for qq in queries)
+    assert in_group_holdout("ctx", 0.15, "a") == in_group_holdout("ctx", 0.15, "a")
+
+
+def test_format_shares_follow_the_target():
+    picks = Counter(pick_format(f"k{i}") for i in range(4000))
+    assert abs(picks["tool"] / 4000 - 0.40) < 0.03
+    assert abs(picks["separate"] / 4000 - 0.25) < 0.03
+    assert abs(picks["inline"] / 4000 - 0.35) < 0.03
+
+
+# --- mix --------------------------------------------------------------------
+
+
+def test_mixes_fill_the_budget_and_cap_abstain():
+    for mix, budget in ((q.MIX_CONTINUE, 24_000_000), (q.MIX_FRESH, 120_000_000)):
+        assert q.mix_tokens(mix) == budget
+        assert 0.10 <= q.abstain_share(mix) <= q.MAX_ABSTAIN_SHARE
+        assert "synthqa_json" not in mix and not any("json" in name for name in mix)
+    writing = sum(tokens for _, tokens, _ in q.STAGE2_WRITING.values())
+    stage2 = dict(q.MIX_CONTINUE)
+    src, tokens, flag = stage2["ultrachat"]
+    stage2["ultrachat"] = (src, tokens - writing, flag)
+    stage2.update(q.STAGE2_WRITING)
+    assert q.mix_tokens(stage2) == 24_000_000
+    assert q.abstain_share(stage2) == pytest.approx(q.abstain_share(q.MIX_CONTINUE))
+
+
+# --- scorer -----------------------------------------------------------------
+
+
+def test_is_abstention_matches_paraphrased_refusals():
+    for text in (
+        "The location does not contain the answer.",
+        "I am sorry but I don't have any information on that",
+        "I apologize, but I don't have information on the temperature.",
+        "The context does not answer the question.",
+        ABSTAIN_TEXT,
+    ):
+        assert is_abstention(text), text
+    for text in ("Paris is the capital of France.", "No.", "The wage is $18.", "There is no pool."):
+        assert not is_abstention(text), text
+
+
+def test_thousands_separators_do_not_split_numbers():
+    assert token_f1("$2,000", "2000") == 1.0
+    assert token_f1("50,000 people", "50000 people") == 1.0
+
+
+def test_score_items_reports_refusal_echo_json_and_booleans():
+    items = [
+        {"question": "Is it $18? (Yes/No)", "golds": ["Yes"], "kind": "boolean", "unanswerable": False},
+        {"question": "True or False: it opens at 9.", "golds": ["FALSE"], "kind": "boolean", "unanswerable": False},
+        {"question": "Extract the wage.", "golds": ["$18"], "kind": "extraction", "unanswerable": False},
+        {"question": "What is the cafe's name?", "golds": ["The cafe is Bean."], "kind": "qa", "unanswerable": False},
+        {"question": "Tips?", "golds": [ABSTAIN_TEXT], "kind": "unanswerable", "unanswerable": True},
+    ]
+    preds = ["Yes.", "True", "The hourly wage is $18 per hour.", "What is the cafe's name?", '{"tips": 5}']
+    out = q.score_items(items, preds)
+    assert out["boolean_acc"] == 0.5
+    assert out["false_refusal"] == 0.0
+    assert out["unanswerable_abstain"] == 0.0
+    assert out["extraction_len_ratio"] == 7.0
+    assert out["echo_rate"] == pytest.approx(0.2) and out["json_rate"] == pytest.approx(0.2)
+
+
+def test_selection_gates_on_dev_refusals_and_reasoning_floors():
+    def flat(dev_f1, refusal, abstain, hotpot):
+        out = {}
+        for fmt in CONTEXT_FORMATS:
+            out[f"synthqa_dev/{fmt}/answerable_f1"] = dev_f1
+            out[f"synthqa_dev/{fmt}/false_refusal"] = refusal
+            out[f"synthqa_dev/{fmt}/unanswerable_abstain"] = abstain
+            out[f"hotpot/{fmt}/answerable_f1"] = hotpot
+        return out
+
+    base = flat(0.40, 0.05, 0.70, 0.50)
+    assert q.selection(flat(0.45, 0.05, 0.70, 0.50), base) == (pytest.approx(0.45), "ok")
+    assert q.selection(flat(0.50, 0.20, 0.70, 0.50), base)[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.30, 0.50), base)[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.70, 0.45), base)[0] is None

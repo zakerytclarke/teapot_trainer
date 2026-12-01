@@ -1,0 +1,909 @@
+"""In-context QnA across three context formats, from sft-6a73e9-2m.
+
+Stage 1 of docs/in-context-qa-proposal.md. Existing data only: SynthQA (no
+JSON), SQuAD v2, HotpotQA distractor, teapot-chat, UltraChat. Every QnA row is
+rendered as one of three prompt shapes (``teapottrainer.qa_formats``):
+
+* tool: one ``role: tool`` message per context chunk, then the question;
+* separate: context user message, then a question user message;
+* inline: ``Context: ... Question: ...`` in one user message.
+
+Data rules: JSON dropped everywhere; SynthQA dev split grouped by context
+(never trained); teapot-chat holdout grouped by normalized query; Yes/No
+rebalanced by resampling the minority label; extraction golds kept only when
+short; sentence golds that echo the question dropped; 20% of questions get
+typo / lowercase / no-"?" noise with the gold unchanged; abstain targets held
+under 25% of QnA tokens.
+
+Stage 2 (writing) is off unless QA_STAGE=2; see the gate in the proposal.
+r=1, embedder frozen, every example fits in 2048. Never push HF main.
+
+    QA_ARM=continue (default): init runs/init/sft-6a73e9-2m, LR 3e-5, 24M tokens
+    QA_ARM=fresh: init the 63B base, LR 3e-4, 120M tokens
+    QA_INIT=<path> overrides the init directory.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import train_clean_sft as clean
+from teapottrainer import (
+    HOTPOT,
+    HOTPOT_VAL,
+    SQUAD_V2,
+    SQUAD_V2_VAL,
+    SYNTHQA,
+    SYNTHQA_TEST,
+    CheckpointRule,
+    DatasetSpec,
+    ModelConfig,
+    TeapotForCausalLM,
+    TrainingConfig,
+    TrainingPhase,
+    build_rag_config,
+    teapot_chat,
+)
+from teapottrainer.datasets import _SPAN_WEIGHT, _STOP_WEIGHT
+from teapottrainer.evals import _generate
+from teapottrainer.formatting import ABSTAIN_TEXT, ANSWER_SYSTEM, RAG_SYSTEM, _as_text, render_prompt
+from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
+from teapottrainer.qa_formats import (
+    CONTEXT_FORMATS,
+    DEFAULT_FORMAT_SHARES,
+    answer_chunk_index,
+    asks_short_answer,
+    balance_copies,
+    boolean_label,
+    boolean_template,
+    canonical_label,
+    document_chunks,
+    echoes_question,
+    hotpot_blocks,
+    in_group_holdout,
+    keyed_rng,
+    looks_json,
+    noisy_question,
+    normalized_query,
+    order_documents,
+    pick_format,
+    qa_messages,
+    short_ask,
+    snippet_chunks,
+    stable01,
+    synthqa_row_kind,
+)
+from teapottrainer.trainer import _unwrap
+
+AGENT_SYSTEM = clean.AGENT_SYSTEM
+SEQ_LEN = clean.SEQ_LEN
+
+ARM = os.environ.get("QA_ARM", "continue").strip().lower()
+STAGE = int(os.environ.get("QA_STAGE", "1"))
+if ARM not in {"continue", "fresh"}:
+    raise SystemExit(f"QA_ARM must be continue or fresh, got {ARM!r}")
+CONTINUE_INIT = "runs/init/sft-6a73e9-2m"  # huggingface-cli download teapotai/teapot1 --revision sft-6a73e9-2m
+FRESH_INIT = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
+INIT_FROM = os.environ.get("QA_INIT") or (CONTINUE_INIT if ARM == "continue" else FRESH_INIT)
+PEAK_LR = 3e-5 if ARM == "continue" else 3e-4
+TOKEN_BUDGET = 24_000_000 if ARM == "continue" else 120_000_000
+EVAL_EVERY_TOKENS = 4_000_000 if ARM == "continue" else 20_000_000
+
+FORMAT_SHARES = dict(DEFAULT_FORMAT_SHARES)
+QUESTION_NOISE_RATE = 0.20
+SYNTHQA_DEV_RATIO = 0.15  # 20 of 156 train contexts, ~12% of rows
+TEAPOT_HOLDOUT_RATIO = 0.10
+MAX_ABSTAIN_SHARE = 0.25
+SQUAD_SHORT_MAX_WORDS = 4
+EVAL_BATCH = 16
+
+RUN_LOG_DIR = Path("logs/qa_formats")
+EVAL_JSONL = RUN_LOG_DIR / "eval.jsonl"
+WRONG_JSONL = RUN_LOG_DIR / "wrong.jsonl"
+BASELINE_JSON = RUN_LOG_DIR / f"baseline_{ARM}.json"
+
+
+# ---------------------------------------------------------------------------
+# Splits
+
+
+def synthqa_is_dev(context: str) -> bool:
+    return in_group_holdout(context or "", SYNTHQA_DEV_RATIO, salt="synthqa-dev")
+
+
+def teapot_is_holdout(query: str) -> bool:
+    return in_group_holdout(normalized_query(query), TEAPOT_HOLDOUT_RATIO, salt="teapot-holdout")
+
+
+_SYNTHQA_TRAIN_DOCS: list[str] | None = None
+
+
+def synthqa_train_docs() -> list[str]:
+    """Distinct SynthQA train contexts outside the dev split. Distractor pool."""
+    global _SYNTHQA_TRAIN_DOCS
+    if _SYNTHQA_TRAIN_DOCS is None:
+        _SYNTHQA_TRAIN_DOCS = [doc for doc in clean._synthqa_passages() if not synthqa_is_dev(doc)]
+    return _SYNTHQA_TRAIN_DOCS
+
+
+_SYNTHQA_COUNTS: dict[str, dict[str, int]] | None = None
+
+
+def synthqa_label_counts() -> dict[str, dict[str, int]]:
+    """Boolean label counts per template over SynthQA train outside dev."""
+    global _SYNTHQA_COUNTS
+    if _SYNTHQA_COUNTS is None:
+        counts: dict[str, Counter] = defaultdict(Counter)
+        for row in clean.open_dataset(SYNTHQA, streaming=False):
+            if synthqa_is_dev(_as_text(row.get("context"))) or synthqa_row_kind(row) != "boolean":
+                continue
+            label = boolean_label(_as_text(row.get("answer")))
+            template = boolean_template(_as_text(row.get("question")))
+            counts[template][canonical_label(label, template)] += 1
+        _SYNTHQA_COUNTS = {k: dict(v) for k, v in counts.items()}
+    return _SYNTHQA_COUNTS
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+
+
+def render_qa(system: str, chunks: list[str], question: str, fmt: str) -> str:
+    return render_prompt(qa_messages(system, chunks, question, fmt))
+
+
+def fit_qa(
+    system: str,
+    gold_chunks: list[str],
+    question: str,
+    answer: str,
+    fmt: str,
+    key: str,
+    distractor_docs: list[list[str]] | None = None,
+) -> tuple[str, str] | None:
+    """Prompt with as many distractor documents as fit in 2048. Gold chunks are never dropped."""
+    docs = [doc for doc in (distractor_docs or []) if doc]
+    while True:
+        chunks = order_documents(gold_chunks, docs, key) if docs else list(gold_chunks)
+        prompt = render_qa(system, chunks, question, fmt)
+        if clean._fits_est(prompt, answer) and clean._fits(prompt, answer):
+            return prompt, answer
+        if not docs:
+            return None
+        docs = docs[:-1]
+
+
+def formats_for(key: str, n: int) -> list[str]:
+    """``n`` formats for one row, starting at the keyed pick and cycling."""
+    first = pick_format(key, FORMAT_SHARES)
+    start = CONTEXT_FORMATS.index(first)
+    return [CONTEXT_FORMATS[(start + i) % len(CONTEXT_FORMATS)] for i in range(n)]
+
+
+def _synthqa_distractors(context: str, key: str) -> list[list[str]]:
+    rng = keyed_rng("distract|" + key)
+    if rng.random() < 0.5:
+        return []
+    pool = [doc for doc in synthqa_train_docs() if doc != context]
+    if not pool:
+        return []
+    return [document_chunks(pool[rng.randrange(len(pool))])]
+
+
+# ---------------------------------------------------------------------------
+# SynthQA
+
+
+def _synthqa_pairs(row: dict, answer: str, n_formats: int, salt: str, question: str | None = None):
+    context = _as_text(row.get("context"))
+    question = question or _as_text(row.get("question"))
+    chunks = document_chunks(context)
+    pairs = []
+    for i, fmt in enumerate(formats_for(salt + question, n_formats)):
+        key = f"{salt}|{question}|{fmt}|{i}"
+        asked = noisy_question(question, key, QUESTION_NOISE_RATE)
+        pair = fit_qa(AGENT_SYSTEM, chunks, asked, answer, fmt, key, _synthqa_distractors(context, key))
+        if pair is not None:
+            pairs.append(pair)
+    return pairs or None
+
+
+def format_synthqa_answerable_fmt(row: dict):
+    """Sentence QA and short extraction in all three formats; summaries once."""
+    if synthqa_is_dev(_as_text(row.get("context"))):
+        return None
+    kind = synthqa_row_kind(row)
+    if kind not in {"qa", "extraction", "summarization"}:
+        return None
+    question = _as_text(row.get("question"))
+    answer = _as_text(row.get("answer"))
+    if echoes_question(question, answer):
+        return None
+    n_formats = 1 if kind == "summarization" else len(CONTEXT_FORMATS)
+    return _synthqa_pairs(row, answer, n_formats, salt="sq-ans")
+
+
+def format_synthqa_boolean_fmt(row: dict):
+    """Label-only golds, minority label resampled so each template comes out 50/50."""
+    if synthqa_is_dev(_as_text(row.get("context"))) or synthqa_row_kind(row) != "boolean":
+        return None
+    question = _as_text(row.get("question"))
+    template = boolean_template(question)
+    gold = canonical_label(boolean_label(_as_text(row.get("answer"))), template)
+    copies = balance_copies(gold, synthqa_label_counts().get(template, {}), question)
+    return _synthqa_pairs(row, gold, max(copies, 1), salt="sq-bool")
+
+
+def format_synthqa_unanswerable_fmt(row: dict):
+    """Refusal golds, plus a chunk-removed near-miss for short extraction rows.
+
+    The near-miss drops the one chunk that holds the gold span. It is kept only
+    when the span is then absent from every remaining chunk.
+    """
+    context = _as_text(row.get("context"))
+    if synthqa_is_dev(context):
+        return None
+    kind = synthqa_row_kind(row)
+    question = _as_text(row.get("question"))
+    if kind == "unanswerable":
+        return _synthqa_pairs(row, ABSTAIN_TEXT, 1, salt="sq-unans")
+    if kind != "extraction":
+        return None
+    answer = _as_text(row.get("answer"))
+    chunks = document_chunks(context)
+    index = answer_chunk_index(chunks, answer)
+    if index is None or len(chunks) < 3:
+        return None
+    kept = chunks[:index] + chunks[index + 1 :]
+    if any(answer.lower() in chunk.lower() for chunk in kept):
+        return None
+    fmt = pick_format("sq-near|" + question, FORMAT_SHARES)
+    key = f"sq-near|{question}|{fmt}"
+    pair = fit_qa(AGENT_SYSTEM, kept, noisy_question(question, key, QUESTION_NOISE_RATE), ABSTAIN_TEXT, fmt, key)
+    return [pair] if pair else None
+
+
+# ---------------------------------------------------------------------------
+# SQuAD
+
+
+def _squad_same_title(row: dict, key: str, n: int) -> list[list[str]]:
+    clean._index_squad()
+    gold = str(row.get("context") or "").strip()
+    title = str(row.get("title") or "").strip()
+    pool = [p for p in (clean._SQUAD_BY_TITLE or {}).get(title, []) if p != gold]
+    rng = keyed_rng("squad-d|" + key)
+    rng.shuffle(pool)
+    return [[p] for p in pool[: rng.randint(0, n)]]
+
+
+def _squad_spans(row: dict) -> list[str]:
+    return [str(t).strip() for t in (row.get("answers") or {}).get("text") or [] if str(t).strip()]
+
+
+def format_squad_span_fmt(row: dict):
+    """SQuAD v2 span or abstain under RAG_SYSTEM; answerable rows get 0-2 same-title passages as extra chunks."""
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not context or not question:
+        return None
+    spans = _squad_spans(row)
+    answer = spans[0] if spans else ABSTAIN_TEXT
+    # A same-title passage can answer a v2 unanswerable question, so those stay gold-only.
+    distract = _squad_same_title(row, question, 2) if spans else []
+    fmt = pick_format("squad|" + question, FORMAT_SHARES)
+    key = f"squad|{question}|{fmt}"
+    pair = fit_qa(RAG_SYSTEM, [context], noisy_question(question, key, QUESTION_NOISE_RATE), answer, fmt, key, distract)
+    return [pair] if pair else None
+
+
+def format_squad_answerable_fmt(row: dict):
+    return format_squad_span_fmt(row) if _squad_spans(row) else None
+
+
+def format_squad_unanswerable_fmt(row: dict):
+    return None if _squad_spans(row) else format_squad_span_fmt(row)
+
+
+def format_squad_short_fmt(row: dict):
+    """Explicit short-answer ask under the sentence system. Gold is the bare span."""
+    spans = _squad_spans(row)
+    if not spans or len(spans[0].split()) > SQUAD_SHORT_MAX_WORDS:
+        return None
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not context or not question:
+        return None
+    asked = short_ask(question, question)
+    fmt = pick_format("squad-short|" + question, FORMAT_SHARES)
+    key = f"squad-short|{question}|{fmt}"
+    pair = fit_qa(AGENT_SYSTEM, [context], noisy_question(asked, key, QUESTION_NOISE_RATE), spans[0], fmt, key)
+    return [pair] if pair else None
+
+
+# ---------------------------------------------------------------------------
+# HotpotQA
+
+
+def _hotpot_gold(row: dict) -> str:
+    answer = str(row.get("answer") or "").strip()
+    label = boolean_label(answer)
+    return canonical_label(label, "yn") if label in {"yes", "no"} else answer
+
+
+def format_hotpot_fmt(row: dict):
+    """Each Hotpot paragraph is a chunk, in keyed order. Yes/No rows are emitted in two formats."""
+    supporting, distractors = hotpot_blocks(row)
+    question = str(row.get("question") or "").strip()
+    answer = _hotpot_gold(row)
+    if not supporting or not question or not answer:
+        return None
+    n_formats = 2 if answer in {"Yes", "No"} else 1
+    pairs = []
+    for i, fmt in enumerate(formats_for("hotpot|" + question, n_formats)):
+        key = f"hotpot|{question}|{fmt}|{i}"
+        pair = fit_qa(
+            ANSWER_SYSTEM,
+            [],
+            noisy_question(question, key, QUESTION_NOISE_RATE),
+            answer,
+            fmt,
+            key,
+            [[block] for block in supporting + distractors],
+        )
+        if pair is not None and all(block.split("\n", 1)[0] in pair[0] for block in supporting):
+            pairs.append(pair)
+    return pairs or None
+
+
+def format_hotpot_hardneg_fmt(row: dict):
+    """Supporting paragraphs removed, abstain under the sentence system. Dropped if the answer string remains."""
+    supporting, distractors = hotpot_blocks(row)
+    question = str(row.get("question") or "").strip()
+    answer = str(row.get("answer") or "").strip()
+    if not supporting or not distractors or not question or boolean_label(answer):
+        return None
+    if answer.lower() in " ".join(distractors).lower():
+        return None
+    fmt = pick_format("hotpot-neg|" + question, FORMAT_SHARES)
+    key = f"hotpot-neg|{question}|{fmt}"
+    pair = fit_qa(AGENT_SYSTEM, [], question, ABSTAIN_TEXT, fmt, key, [[b] for b in distractors])
+    return [pair] if pair else None
+
+
+# ---------------------------------------------------------------------------
+# teapot-chat
+
+TEAPOT_DEFAULT_SYSTEM = 'You are Teapot. If a user asks who you are, reply "I am Teapot".'
+_TEAPOT_SEEN: Counter = Counter()
+_TEAPOT_DUPES: Counter | None = None
+
+
+def _teapot_key(row: dict) -> str:
+    return normalized_query(_as_text(row.get("query"))) + "\n" + _as_text(row.get("response")).strip()
+
+
+def _teapot_dupe_counts() -> Counter:
+    global _TEAPOT_DUPES
+    if _TEAPOT_DUPES is None:
+        _TEAPOT_DUPES = Counter(_teapot_key(row) for row in clean.open_dataset(teapot_chat.train, streaming=False))
+    return _TEAPOT_DUPES
+
+
+def teapot_pair(row: dict, fmt: str) -> tuple[str, str] | None:
+    query = _as_text(row.get("query"))
+    response = _as_text(row.get("response"))
+    if not query or not response or looks_json(response):
+        return None
+    system = _as_text(row.get("system_prompt")) or TEAPOT_DEFAULT_SYSTEM
+    chunks = snippet_chunks(_as_text(row.get("context")))
+    prompt = render_qa(system, chunks, query, fmt)
+    if not (clean._fits_est(prompt, response) and clean._fits(prompt, response)):
+        return None
+    return prompt, response
+
+
+def format_teapot_fmt(row: dict):
+    """Training side of the query-grouped split; one emission per exact duplicate group per pass."""
+    query = _as_text(row.get("query"))
+    if not query or teapot_is_holdout(query):
+        return None
+    key = _teapot_key(row)
+    seen = _TEAPOT_SEEN[key]
+    _TEAPOT_SEEN[key] += 1
+    if seen % max(_teapot_dupe_counts().get(key, 1), 1):
+        return None
+    pair = teapot_pair(row, pick_format("teapot|" + key, FORMAT_SHARES))
+    return [pair] if pair else None
+
+
+# ---------------------------------------------------------------------------
+# Sources and mix
+
+SYNTHQA_ANS_FMT = SYNTHQA.formatted(format_synthqa_answerable_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_BOOL_FMT = SYNTHQA.formatted(format_synthqa_boolean_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+SYNTHQA_UNANS_FMT = SYNTHQA.formatted(format_synthqa_unanswerable_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_ANS_FMT = SQUAD_V2.formatted(format_squad_answerable_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_UNANS_FMT = SQUAD_V2.formatted(format_squad_unanswerable_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+SQUAD_SHORT_FMT = SQUAD_V2.formatted(format_squad_short_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+HOTPOT_FMT = HOTPOT.formatted(format_hotpot_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+HOTPOT_HARDNEG_FMT = HOTPOT.formatted(format_hotpot_hardneg_fmt, token_loss_weight_fn=_SPAN_WEIGHT)
+TEAPOT_FMT = teapot_chat.train.formatted(format_teapot_fmt, token_loss_weight_fn=_STOP_WEIGHT)
+ULTRACHAT = clean.ULTRACHAT_FIT
+
+# Token targets. Examples per pass, passes and row counts are in the proposal (§2).
+# Abstain families (third field True) are held under MAX_ABSTAIN_SHARE of QnA tokens.
+MIX_CONTINUE: dict[str, tuple[object, int, bool]] = {
+    "synthqa_answerable": (SYNTHQA_ANS_FMT, 6_000_000, False),
+    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_000_000, False),
+    "synthqa_unanswerable": (SYNTHQA_UNANS_FMT, 600_000, True),
+    "squad_answerable": (SQUAD_ANS_FMT, 3_000_000, False),
+    "squad_short": (SQUAD_SHORT_FMT, 600_000, False),
+    "squad_unanswerable": (SQUAD_UNANS_FMT, 1_400_000, True),
+    "hotpot": (HOTPOT_FMT, 3_500_000, False),
+    "hotpot_hardneg": (HOTPOT_HARDNEG_FMT, 600_000, True),
+    "teapot_chat": (TEAPOT_FMT, 1_200_000, False),
+    "ultrachat": (ULTRACHAT, 6_100_000, False),
+}
+MIX_FRESH: dict[str, tuple[object, int, bool]] = {
+    "synthqa_answerable": (SYNTHQA_ANS_FMT, 15_000_000, False),
+    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 2_000_000, False),
+    "synthqa_unanswerable": (SYNTHQA_UNANS_FMT, 1_500_000, True),
+    "squad_answerable": (SQUAD_ANS_FMT, 15_000_000, False),
+    "squad_short": (SQUAD_SHORT_FMT, 3_000_000, False),
+    "squad_unanswerable": (SQUAD_UNANS_FMT, 5_500_000, True),
+    "hotpot": (HOTPOT_FMT, 12_000_000, False),
+    "hotpot_hardneg": (HOTPOT_HARDNEG_FMT, 2_000_000, True),
+    "teapot_chat": (TEAPOT_FMT, 3_000_000, False),
+    "ultrachat": (ULTRACHAT, 56_000_000, False),
+    "fineweb_replay": (clean.fineweb_edu.train, 5_000_000, False),
+}
+NON_QNA = {"ultrachat", "fineweb_replay"}
+
+# Stage 2 adds writing on top of a QnA mix that passed. Off by default.
+STAGE2_WRITING: dict[str, tuple[object, int, bool]] = {
+    "smol_summarize": (clean.SUMMARIZE_FIT, 1_000_000, False),
+    "smol_rewrite": (clean.REWRITE_FIT, 1_500_000, False),
+    "explore_rewrite": (clean.EXPLORE_REWRITE, 1_000_000, False),
+    "explore_reformat": (clean.EXPLORE_REFORMAT, 500_000, False),
+}
+
+
+def active_mix() -> dict[str, tuple[object, int, bool]]:
+    mix = dict(MIX_CONTINUE if ARM == "continue" else MIX_FRESH)
+    if STAGE >= 2:
+        writing = sum(tokens for _, tokens, _ in STAGE2_WRITING.values())
+        src, tokens, abstain = mix["ultrachat"]
+        mix["ultrachat"] = (src, tokens - writing, abstain)
+        mix.update(STAGE2_WRITING)
+    return mix
+
+
+def mix_tokens(mix: dict | None = None) -> int:
+    return sum(tokens for _, tokens, _ in (mix or active_mix()).values())
+
+
+def abstain_share(mix: dict | None = None) -> float:
+    mix = mix or active_mix()
+    qna = sum(tokens for name, (_, tokens, _) in mix.items() if name not in NON_QNA and name not in STAGE2_WRITING)
+    abstain = sum(tokens for name, (_, tokens, is_abstain) in mix.items() if is_abstain)
+    return abstain / qna if qna else 0.0
+
+
+def check_mix() -> None:
+    mix = active_mix()
+    used = mix_tokens(mix)
+    if used != TOKEN_BUDGET:
+        raise ValueError(f"mix uses {used:,} tokens, budget {TOKEN_BUDGET:,}")
+    share = abstain_share(mix)
+    if share > MAX_ABSTAIN_SHARE:
+        raise ValueError(f"abstain share {share:.3f} over {MAX_ABSTAIN_SHARE}")
+    print(f" mix ({ARM}, stage {STAGE}, {used:,} tokens, abstain {share:.1%} of QnA):")
+    for name, (_, tokens, is_abstain) in mix.items():
+        print(f"  {name}: {tokens:,} ({100.0 * tokens / used:.1f}%){'  abstain' if is_abstain else ''}")
+
+
+def mix_datasets() -> list[DatasetSpec]:
+    return [
+        DatasetSpec(source=src, target_tokens=tokens, weight=max(tokens / 1_000_000, 0.01))
+        for src, tokens, _ in active_mix().values()
+        if tokens > 0
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Per-format evals
+
+
+def synthqa_eval_rows(split: str) -> list[dict]:
+    """``test`` is SynthQA test; ``dev`` is the context-grouped dev slice of train.
+
+    Rows are typed with ``synthqa_row_kind``, so JSON is dropped and refusal golds
+    count as unanswerable on both splits.
+    """
+    src = SYNTHQA_TEST if split == "test" else SYNTHQA
+    rows = []
+    for row in clean.open_dataset(src, streaming=False):
+        row = dict(row)
+        context = _as_text(row.get("context"))
+        if not context or not _as_text(row.get("question")):
+            continue
+        if split == "dev" and not synthqa_is_dev(context):
+            continue
+        if synthqa_row_kind(row) is None:
+            continue
+        rows.append(row)
+    return rows
+
+
+def synthqa_eval_item(row: dict, fmt: str) -> dict | None:
+    kind = synthqa_row_kind(row)
+    if kind is None:
+        return None
+    answer = _as_text(row.get("answer"))
+    unanswerable = kind == "unanswerable"
+    gold = ABSTAIN_TEXT if unanswerable else answer
+    prompt = render_qa(AGENT_SYSTEM, document_chunks(_as_text(row.get("context"))), _as_text(row.get("question")), fmt)
+    if not clean._fits(prompt, gold):
+        return None
+    return {
+        "prompt": prompt,
+        "golds": [gold],
+        "question": _as_text(row.get("question")),
+        "kind": "unanswerable" if unanswerable else kind,
+        "unanswerable": unanswerable,
+    }
+
+
+def squad_eval_item(row: dict, fmt: str) -> dict | None:
+    spans = _squad_spans(row)
+    question = str(row.get("question") or "").strip()
+    prompt = render_qa(RAG_SYSTEM, [str(row.get("context") or "")], question, fmt)
+    gold = spans[0] if spans else ABSTAIN_TEXT
+    if not clean._fits(prompt, gold):
+        return None
+    return {"prompt": prompt, "golds": spans or [ABSTAIN_TEXT], "question": question,
+            "kind": "span" if spans else "unanswerable", "unanswerable": not spans}
+
+
+def hotpot_eval_item(row: dict, fmt: str) -> dict | None:
+    context = row.get("context") or {}
+    blocks = [
+        f"{title}\n{' '.join(s.strip() for s in sents)}".strip()
+        for title, sents in zip(context.get("title") or [], context.get("sentences") or [])
+    ]
+    question = str(row.get("question") or "").strip()
+    gold = _hotpot_gold(row)
+    prompt = render_qa(ANSWER_SYSTEM, blocks, question, fmt)
+    if not clean._fits(prompt, gold):
+        return None
+    return {"prompt": prompt, "golds": [gold], "question": question,
+            "kind": "boolean" if gold in {"Yes", "No"} else "span", "unanswerable": False}
+
+
+def teapot_eval_rows() -> list[dict]:
+    rows, seen = [], set()
+    for row in clean.open_dataset(teapot_chat.train, streaming=False):
+        query = _as_text(row.get("query"))
+        if not query or not teapot_is_holdout(query):
+            continue
+        key = _teapot_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(dict(row))
+    return rows
+
+
+def teapot_eval_item(row: dict, fmt: str) -> dict | None:
+    pair = teapot_pair(row, fmt)
+    if pair is None:
+        return None
+    return {"prompt": pair[0], "golds": [pair[1]], "question": _as_text(row.get("query")),
+            "kind": "chat", "unanswerable": False}
+
+
+def score_items(items: list[dict], preds: list[str]) -> dict[str, float]:
+    """F1, false refusal, abstain, boolean accuracy, length ratio, echo and JSON rates."""
+    ans_f1, ans_abstain, unans_abstain, answered = [], [], [], []
+    by_kind: dict[str, list[float]] = defaultdict(list)
+    bool_acc, ext_pred_words, ext_gold_words = [], [], []
+    echo, json_out = [], []
+    for item, pred in zip(items, preds):
+        abstained = is_abstention(pred)
+        echo.append(1.0 if echoes_question(item["question"], pred) else 0.0)
+        json_out.append(1.0 if looks_json(pred) else 0.0)
+        if item["unanswerable"]:
+            unans_abstain.append(1.0 if abstained else 0.0)
+            continue
+        _em, f1, _ = best_span_scores(pred, item["golds"])
+        ans_f1.append(f1)
+        ans_abstain.append(1.0 if abstained else 0.0)
+        by_kind[item["kind"]].append(f1)
+        if not abstained:
+            answered.append(f1)
+        if item["kind"] == "boolean":
+            gold = boolean_label(item["golds"][0]) or ""
+            got = boolean_label(pred, allow_explanation=True) or ""
+            same = {"true": "yes", "false": "no"}
+            bool_acc.append(1.0 if same.get(got, got) == same.get(gold, gold) and got else 0.0)
+        if item["kind"] == "extraction":
+            ext_pred_words.append(len(pred.split()))
+            ext_gold_words.append(max(len(item["golds"][0].split()), 1))
+    mean = lambda xs: sum(xs) / len(xs)  # noqa: E731
+    out: dict[str, float] = {}
+    if ans_f1:
+        out["answerable_f1"] = mean(ans_f1)
+        out["false_refusal"] = mean(ans_abstain)
+        out["support_answerable"] = float(len(ans_f1))
+    if answered:
+        out["answerable_f1_answered"] = mean(answered)
+    if unans_abstain:
+        out["unanswerable_abstain"] = mean(unans_abstain)
+        out["support_unanswerable"] = float(len(unans_abstain))
+    for kind, scores in by_kind.items():
+        out[f"f1_{kind}"] = mean(scores)
+    if bool_acc:
+        out["boolean_acc"] = mean(bool_acc)
+    if ext_pred_words:
+        out["extraction_len_ratio"] = mean(ext_pred_words) / mean(ext_gold_words)
+    if echo:
+        out["echo_rate"] = mean(echo)
+        out["json_rate"] = mean(json_out)
+    return out
+
+
+def eval_families() -> list[tuple[str, callable, callable, int]]:
+    def squad_rows():
+        rows = list(clean.open_dataset(SQUAD_V2_VAL, streaming=False))
+        rng = keyed_rng("squad-eval")
+        ans = [r for r in rows if _squad_spans(r)]
+        unans = [r for r in rows if not _squad_spans(r)]
+        rng.shuffle(ans)
+        rng.shuffle(unans)
+        return ans[:100] + unans[:100]
+
+    def hotpot_rows():
+        rows = list(clean.open_dataset(HOTPOT_VAL, streaming=False))
+        keyed_rng("hotpot-eval").shuffle(rows)
+        return rows[:100]
+
+    return [
+        ("synthqa_test", lambda: synthqa_eval_rows("test"), synthqa_eval_item, 160),
+        ("synthqa_dev", lambda: synthqa_eval_rows("dev"), synthqa_eval_item, 160),
+        ("squad", squad_rows, squad_eval_item, 64),
+        ("hotpot", hotpot_rows, hotpot_eval_item, 48),
+        ("teapot_chat", teapot_eval_rows, teapot_eval_item, 160),
+    ]
+
+
+def format_mean(flat: dict[str, float], family: str, metric: str) -> float | None:
+    values = [flat[f"{family}/{fmt}/{metric}"] for fmt in CONTEXT_FORMATS if f"{family}/{fmt}/{metric}" in flat]
+    return sum(values) / len(values) if values else None
+
+
+# Selection is on dev only. Floors keep a dev gain from costing refusals or reasoning.
+DEV_FALSE_REFUSAL_MAX = 0.10
+DEV_UNANS_ABSTAIN_MIN = 0.55
+FORMAT_SPREAD_MAX = 0.06
+
+
+def selection(flat: dict[str, float], baseline: dict[str, float] | None) -> tuple[float | None, str]:
+    dev_f1 = format_mean(flat, "synthqa_dev", "answerable_f1")
+    if dev_f1 is None:
+        return None, "no dev F1"
+    refusal = format_mean(flat, "synthqa_dev", "false_refusal") or 0.0
+    abstain = format_mean(flat, "synthqa_dev", "unanswerable_abstain")
+    if refusal > DEV_FALSE_REFUSAL_MAX:
+        return None, f"dev false refusal {refusal:.3f} > {DEV_FALSE_REFUSAL_MAX}"
+    if abstain is not None and abstain < DEV_UNANS_ABSTAIN_MIN:
+        return None, f"dev unanswerable abstain {abstain:.3f} < {DEV_UNANS_ABSTAIN_MIN}"
+    if baseline:
+        for family, metric, slack in (("hotpot", "answerable_f1", 0.02), ("squad", "answerable_f1", 0.02)):
+            now, base = format_mean(flat, family, metric), format_mean(baseline, family, metric)
+            if now is not None and base is not None and now < base - slack:
+                return None, f"{family} {metric} {now:.3f} < baseline {base:.3f} - {slack}"
+    return dev_f1, "ok"
+
+
+def qa_metrics(model, tokenizer, device, cap: int = 400) -> dict[str, float]:
+    """Every eval family in every context format, plus per-family means and format spread."""
+    flat: dict[str, float] = {}
+    for family, load_rows, make_item, max_new in eval_families():
+        rows = load_rows()
+        for fmt in CONTEXT_FORMATS:
+            items = [it for it in (make_item(row, fmt) for row in rows[:cap]) if it]
+            preds: list[str] = []
+            for start in range(0, len(items), EVAL_BATCH):
+                batch = items[start : start + EVAL_BATCH]
+                preds.extend(_generate(model, tokenizer, [it["prompt"] for it in batch], max_new, SEQ_LEN, device))
+            for name, value in score_items(items, preds).items():
+                flat[f"{family}/{fmt}/{name}"] = value
+            dump_wrong(family, fmt, items, preds)
+        for metric in ("answerable_f1", "false_refusal", "unanswerable_abstain", "boolean_acc", "echo_rate", "json_rate"):
+            mean = format_mean(flat, family, metric)
+            if mean is not None:
+                flat[f"{family}/mean/{metric}"] = mean
+        f1s = [flat.get(f"{family}/{fmt}/answerable_f1") for fmt in CONTEXT_FORMATS]
+        f1s = [v for v in f1s if v is not None]
+        if f1s:
+            flat[f"{family}/format_spread"] = max(f1s) - min(f1s)
+    return flat
+
+
+def dump_wrong(family: str, fmt: str, items: list[dict], preds: list[str]) -> None:
+    RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with WRONG_JSONL.open("a", encoding="utf-8") as handle:
+        shown = 0
+        for item, pred in zip(items, preds):
+            _em, f1, _ = best_span_scores(pred, item["golds"])
+            if f1 >= 0.5 or shown >= 8:
+                continue
+            shown += 1
+            handle.write(json.dumps({"family": family, "format": fmt, "question": item["question"],
+                                     "gold": item["golds"][0], "pred": pred, "f1": f1}, ensure_ascii=False) + "\n")
+
+
+def load_baseline() -> dict[str, float] | None:
+    if BASELINE_JSON.exists():
+        return json.loads(BASELINE_JSON.read_text()).get("metrics")
+    return None
+
+
+class QaFormatsTrainer(clean.CleanSftTrainer):
+    """Per-format QnA evals every EVAL_EVERY_TOKENS; best checkpoint by SynthQA dev F1."""
+
+    baseline: dict[str, float] | None = None
+    best_dev: float | None = None
+
+    def qa_metrics(self, model, tokenizer) -> dict[str, float]:
+        return qa_metrics(model, tokenizer, self.device, self.eval_example_cap)
+
+    def run_evaluation_suite(self, model, tokenizer, phase_name, global_step, update_best=True, metric_group="eval"):
+        live = _unwrap(model)
+        previous = int(getattr(live.config, "reasoning_effort", 1) or 1)
+        try:
+            live.config.reasoning_effort = 1
+            snapshot = str(Path(self.output_dir) / "checkpoints" / f"{phase_name}_at_eval")
+            self._save_chat = True
+            self._save_weights(live, tokenizer, snapshot)
+            flat = self.qa_metrics(live, tokenizer)
+            if STAGE >= 2:
+                flat.update(self._writing_metrics(live, tokenizer))
+            if self.baseline is None:
+                self.baseline = load_baseline()
+                if self.baseline is None:
+                    print(f" no {BASELINE_JSON}; floors are not applied until `python train_qa_formats.py baseline` runs")
+            score, reason = selection(flat, self.baseline)
+            is_best = score is not None and (self.best_dev is None or score > self.best_dev)
+            if is_best:
+                self.best_dev = score
+                best_dir = str(Path(self.output_dir) / "checkpoints" / "sft_best_dev")
+                self._save_weights(live, tokenizer, best_dir)
+                Path(best_dir, "metrics.json").write_text(json.dumps({"step": global_step, "dev_f1": score, "metrics": flat}, indent=2) + "\n")
+            print(f" QA_EVAL {phase_name} step {global_step} dev_f1={score if score is not None else 'gated'} ({reason}){'  BEST' if is_best else ''}")
+            for key in sorted(flat):
+                if "/mean/" in key or key.endswith("format_spread"):
+                    print(f"   {key}: {flat[key]:.3f}")
+            RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with EVAL_JSONL.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"phase": phase_name, "step": global_step, "arm": ARM, "stage": STAGE,
+                                         "dev_f1": score, "gate": reason, "best": is_best, "metrics": flat}) + "\n")
+            self._log_metrics(phase_name, global_step, flat, group=metric_group)
+            return flat
+        finally:
+            live.config.reasoning_effort = previous
+
+
+def set_reasoning_effort_qa_formats_r1(model, phase: str) -> None:
+    """Force r=1. Unique qualname so this run does not resume 6a73e9."""
+    model.config.reasoning_effort = 1
+
+
+def freeze_embedder_qa_formats_r1(model, phase: str) -> None:
+    """Freeze teapotembedding. Unique qualname; this run does not train retrieval."""
+    embedder = getattr(model, "embedder", None)
+    if embedder is None or getattr(model, "_clean_embedder_frozen", False):
+        return
+    for param in embedder.parameters():
+        param.requires_grad = False
+    model._clean_embedder_frozen = True
+    print(f" Frozen teapotembedding ({sum(p.numel() for p in embedder.parameters()):,} params).")
+
+
+def build_config() -> TrainingConfig:
+    phase = TrainingPhase(
+        name="sft",
+        token_budget=TOKEN_BUDGET,
+        datasets=mix_datasets(),
+        eval_datasets=[],
+        lr=PEAK_LR,
+        compile=False,
+        checkpoint=CheckpointRule(every_tokens=EVAL_EVERY_TOKENS, every_percent=100.0),
+        before_batch=[set_reasoning_effort_qa_formats_r1, freeze_embedder_qa_formats_r1],
+        fork=False,
+        task_eval=False,
+        eval_during=True,
+        save=True,
+        reset_step=True,
+    )
+    return TrainingConfig(
+        model=ModelConfig(
+            model_type="custom",
+            hidden_size=768,
+            num_hidden_layers=16,
+            num_attention_heads=12,
+            num_key_value_heads=4,
+            intermediate_size=2048,
+            max_position_embeddings=2048,
+            custom_config_cls=build_rag_config,
+            custom_model_cls=TeapotForCausalLM,
+        ),
+        phases=[phase],
+        tokenizer="HuggingFaceTB/SmolLM2-135M",
+        chat_format="smollm",
+        init_from=INIT_FROM,
+        batch_size=8,
+        grad_accum=16,
+        lr=PEAK_LR,
+        compile=False,
+        weight_decay=0.1,
+        eval_every_tokens=EVAL_EVERY_TOKENS,
+        eval_every_percent=100.0,
+    )
+
+
+def score_baseline(device: str | None = None) -> dict[str, float]:
+    """Score INIT_FROM on every family and format before training. Selection floors read this."""
+    import torch
+    from transformers import AutoTokenizer
+    from teapottrainer.chat_formats import push_chat_format
+
+    push_chat_format("smollm")
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    clean.set_tokenizer(tokenizer)
+    model = TeapotForCausalLM.from_pretrained(INIT_FROM).to(device)
+    model.config.reasoning_effort = 1
+    model.eval()
+    flat = qa_metrics(model, tokenizer, device)
+    RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    BASELINE_JSON.write_text(json.dumps({"init": INIT_FROM, "metrics": flat}, indent=2) + "\n")
+    for key in sorted(flat):
+        if "/mean/" in key or key.endswith("format_spread"):
+            print(f"   {key}: {flat[key]:.3f}")
+    print(f" wrote {BASELINE_JSON}")
+    return flat
+
+
+def main():
+    import sys
+
+    if sys.argv[1:] == ["baseline"]:
+        score_baseline()
+        return
+    if sys.argv[1:] == ["mix"]:
+        check_mix()
+        return
+    from transformers import AutoTokenizer
+    from teapottrainer.chat_formats import push_chat_format
+
+    push_chat_format("smollm")
+    tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    clean.set_tokenizer(tokenizer)
+    check_mix()
+    if load_baseline() is None:
+        raise SystemExit(f"run `python train_qa_formats.py baseline` first ({BASELINE_JSON} missing)")
+    print(f" init {INIT_FROM}  lr {PEAK_LR}  budget {TOKEN_BUDGET:,}  eval every {EVAL_EVERY_TOKENS:,}")
+    clean.reset_mixture_length_stats()
+    trainer = QaFormatsTrainer(config=build_config())
+    trainer.eval_example_cap = 400
+    trainer.train(fresh=True)
+
+
+if __name__ == "__main__":
+    main()

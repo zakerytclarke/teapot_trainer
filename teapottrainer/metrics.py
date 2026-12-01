@@ -194,27 +194,46 @@ def classify_decision(text: str) -> str:
     return "direct"
 
 
+_THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+
 def _normalize_answer(text: str) -> str:
-    text = (text or "").lower()
+    text = _THOUSANDS_RE.sub("", (text or "").lower())
     text = "".join(ch if ch not in set(string.punctuation) else " " for ch in text)
     tokens = [tok for tok in text.split() if tok not in {"a", "an", "the"}]
     return " ".join(tokens)
 
 
+# Matched after the same normalization as the prediction, so articles and
+# apostrophes in a phrase cannot stop it from matching.
+_ABSTAIN_PHRASES = (
+    ABSTAIN_TEXT,
+    "does not contain the answer",
+    "context does not contain",
+    "not enough information",
+    "cannot be answered",
+    "no answer in the context",
+    "unable to answer",
+    "don't have any information",
+    "do not have any information",
+    "don't have information",
+    "do not have information",
+    "doesn't provide any information",
+    "does not provide any information",
+    "context does not answer",
+)
+_ABSTAIN_NORMALIZED: tuple[str, ...] | None = None
+
+
 def is_abstention(text: str) -> bool:
+    global _ABSTAIN_NORMALIZED
     normalized = _normalize_answer(text)
     if not normalized:
         return True
-    phrases = (
-        _normalize_answer(ABSTAIN_TEXT),
-        "does not contain the answer",
-        "context does not contain",
-        "not enough information",
-        "cannot be answered",
-        "no answer in the context",
-        "unable to answer",
-    )
-    return any(phrase in normalized for phrase in phrases)
+    if _ABSTAIN_NORMALIZED is None:
+        _ABSTAIN_NORMALIZED = tuple(_normalize_answer(phrase) for phrase in _ABSTAIN_PHRASES)
+    padded = f" {normalized} "
+    return any(f" {phrase} " in padded for phrase in _ABSTAIN_NORMALIZED)
 
 
 def token_f1(prediction: str, gold: str) -> float:
