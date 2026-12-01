@@ -344,6 +344,8 @@ def test_is_abstention_matches_paraphrased_refusals():
         "I am sorry but I don't have any information on that",
         "I apologize, but I don't have information on the temperature.",
         "The context does not answer the question.",
+        "I don't have enough information to provide a full answer.",
+        "The context does not include the full list of companies that Maxeda has been owned by.",
         ABSTAIN_TEXT,
     ):
         assert is_abstention(text), text

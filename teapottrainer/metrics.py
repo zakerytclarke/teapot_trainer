@@ -218,9 +218,12 @@ _ABSTAIN_PHRASES = (
     "do not have any information",
     "don't have information",
     "do not have information",
+    "don't have enough information",
+    "do not have enough information",
     "doesn't provide any information",
     "does not provide any information",
     "context does not answer",
+    "context does not include",
 )
 _ABSTAIN_NORMALIZED: tuple[str, ...] | None = None
 

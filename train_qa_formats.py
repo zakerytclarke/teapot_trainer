@@ -713,11 +713,16 @@ SELECT_FAMILIES = {"continue": ("squad", "hotpot"), "fresh": ("synthqa_dev",)}
 GATE_FAMILY = {"continue": "squad", "fresh": "synthqa_dev"}
 FALSE_REFUSAL_MAX = 0.10
 UNANS_ABSTAIN_MIN = 0.55
+# 6a73e9-2m starts at SQuAD false refusal 0.153, so the continue arm gates on
+# "no worse than the init" and leaves the absolute targets to the pass criteria.
+ABSOLUTE_GATES = {"continue": False, "fresh": True}
 # (family, metric, allowed change vs baseline, +1 = may not fall more than slack, -1 = may not rise more than slack)
 STAGE1_FLOORS = {
     "continue": (
         ("hotpot", "answerable_f1", 0.02, 1),
         ("squad", "answerable_f1", 0.02, 1),
+        ("squad", "false_refusal", 0.0, -1),
+        ("squad", "unanswerable_abstain", 0.03, 1),
         ("synthqa_dev", "answerable_f1", 0.03, 1),
         ("synthqa_dev", "false_refusal", 0.03, -1),
     ),
@@ -748,9 +753,9 @@ def selection(
     gate = GATE_FAMILY[arm]
     refusal = format_mean(flat, gate, "false_refusal") or 0.0
     abstain = format_mean(flat, gate, "unanswerable_abstain")
-    if refusal > FALSE_REFUSAL_MAX:
+    if ABSOLUTE_GATES[arm] and refusal > FALSE_REFUSAL_MAX:
         return None, f"{gate} false refusal {refusal:.3f} > {FALSE_REFUSAL_MAX}"
-    if abstain is not None and abstain < UNANS_ABSTAIN_MIN:
+    if ABSOLUTE_GATES[arm] and abstain is not None and abstain < UNANS_ABSTAIN_MIN:
         return None, f"{gate} unanswerable abstain {abstain:.3f} < {UNANS_ABSTAIN_MIN}"
     if baseline:
         for family, metric, slack, direction in STAGE2_FLOORS if stage >= 2 else STAGE1_FLOORS[arm]:
