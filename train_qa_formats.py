@@ -584,8 +584,14 @@ def active_mix() -> dict[str, tuple[object, int, bool]]:
         use_stage2_instructions()
         writing = sum(tokens for _, tokens, _ in STAGE2_WRITING.values())
         src, tokens, abstain = mix["ultrachat"]
-        mix["ultrachat"] = (src, tokens - writing, abstain)
+        mix["ultrachat"] = (src, max(tokens - writing, 0), abstain)
+        qna_budget = TOKEN_BUDGET - writing
+        if qna_budget < 0:
+            raise ValueError(f"writing mix {writing:,} larger than budget {TOKEN_BUDGET:,}")
+        # Keep the 4M writing carve fixed; scale only QnA / leftover UltraChat.
+        mix = _scale_mix(mix, qna_budget)
         mix.update(STAGE2_WRITING)
+        return mix
     return _scale_mix(mix, TOKEN_BUDGET)
 
 
@@ -859,13 +865,17 @@ STAGE1_FLOORS = {
     ),
 }
 # Stage 2 compares against the stage-1 best (scored into the baseline file) and is stricter.
+# F1 slacks are the proposal §7 numbers. Echo / SQuAD FR may not rise; boolean holds
+# within the same 0.02 acc slack used in stage 1. writing_abstain is a hard flag below.
 STAGE2_FLOORS = (
     ("synthqa_dev", "answerable_f1", 0.01, 1),
     ("hotpot", "answerable_f1", 0.01, 1),
     ("squad", "answerable_f1", 0.02, 1),
     ("synthqa_dev", "false_refusal", 0.02, -1),
+    ("squad", "false_refusal", 0.0, -1),
     ("synthqa_dev", "echo_rate", 0.01, -1),
     ("teapot_chat", "echo_rate", 0.01, -1),
+    ("hotpot_bool", "boolean_acc", 0.02, 1),
 )
 
 

@@ -377,6 +377,17 @@ def test_mixes_fill_the_budget_and_cap_abstain():
     assert q.abstain_share(stage2) == pytest.approx(q.abstain_share(q.MIX_CONTINUE))
 
 
+def test_stage2_keeps_the_4m_writing_carve_when_budget_shrinks(monkeypatch):
+    monkeypatch.setattr(q, "STAGE", 2)
+    monkeypatch.setattr(q, "TOKEN_BUDGET", 8_000_000)
+    mix = q.active_mix()
+    writing = sum(tokens for name, (_, tokens, _) in mix.items() if name in q.STAGE2_WRITING)
+    assert writing == 4_000_000
+    assert q.mix_tokens(mix) == 8_000_000
+    assert q.abstain_share(mix) == pytest.approx(q.abstain_share(q.MIX_CONTINUE))
+    assert q.clean.USER_INSTR_RATE == 1.0
+
+
 # --- scorer -----------------------------------------------------------------
 
 
@@ -449,7 +460,6 @@ def test_selection_gates_on_dev_refusals_and_reasoning_floors():
     assert q.selection(refusing, stage1_best, stage=2, arm="fresh") == (None, "writing abstain flagged")
 
 
-
 def test_continue_arm_selects_on_clean_families_and_guards_dev():
     def flat(squad, hotpot, squad_refusal=0.05, dev_f1=0.95, dev_refusal=0.0, bool_acc=0.55, yes_gap=0.05):
         out = {}
@@ -471,6 +481,13 @@ def test_continue_arm_selects_on_clean_families_and_guards_dev():
     assert "synthqa_dev false_refusal" in q.selection(flat(0.70, 0.50, dev_refusal=0.05), base, stage=1, arm="continue")[1]
     assert "hotpot_bool boolean_acc" in q.selection(flat(0.70, 0.50, bool_acc=0.40), base, stage=1, arm="continue")[1]
     assert "hotpot_bool boolean_yes_gap" in q.selection(flat(0.70, 0.50, yes_gap=0.20), base, stage=1, arm="continue")[1]
+    # Stage 2: SQuAD+Hotpot still selects; F1/FR/boolean floors are vs the stage-1 best.
+    pick = flat(0.66, 0.31, squad_refusal=0.13, bool_acc=0.64)
+    ok, reason = q.selection(flat(0.65, 0.31, squad_refusal=0.13, bool_acc=0.64), pick, stage=2, arm="continue")
+    assert ok == pytest.approx(0.48) and reason == "ok"
+    assert "squad false_refusal" in q.selection(flat(0.66, 0.31, squad_refusal=0.16, bool_acc=0.64), pick, stage=2, arm="continue")[1]
+    assert "hotpot_bool boolean_acc" in q.selection(flat(0.66, 0.31, squad_refusal=0.13, bool_acc=0.60), pick, stage=2, arm="continue")[1]
+    assert "squad answerable_f1" in q.selection(flat(0.63, 0.31, squad_refusal=0.13, bool_acc=0.64), pick, stage=2, arm="continue")[1]
 
 
 def test_stage2_puts_every_writing_instruction_in_the_user_turn(monkeypatch):
