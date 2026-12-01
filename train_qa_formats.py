@@ -104,7 +104,7 @@ EVAL_BATCH = 16
 RUN_LOG_DIR = Path("logs/qa_formats")
 EVAL_JSONL = RUN_LOG_DIR / "eval.jsonl"
 WRONG_JSONL = RUN_LOG_DIR / "wrong.jsonl"
-BASELINE_JSON = RUN_LOG_DIR / f"baseline_{ARM}.json"
+BASELINE_JSON = RUN_LOG_DIR / f"baseline_{ARM}_stage{STAGE}.json"
 
 
 # ---------------------------------------------------------------------------
@@ -473,9 +473,19 @@ STAGE2_WRITING: dict[str, tuple[object, int, bool]] = {
 }
 
 
+def use_stage2_instructions() -> None:
+    """Stage-2 writing puts every rewrite and summarize instruction in the user turn.
+
+    A bare user text that the model learns to rewrite is how a question gets
+    echoed back with its typos fixed, so the system-side 40% packing is off.
+    """
+    clean.USER_INSTR_RATE = 1.0
+
+
 def active_mix() -> dict[str, tuple[object, int, bool]]:
     mix = dict(MIX_CONTINUE if ARM == "continue" else MIX_FRESH)
     if STAGE >= 2:
+        use_stage2_instructions()
         writing = sum(tokens for _, tokens, _ in STAGE2_WRITING.values())
         src, tokens, abstain = mix["ultrachat"]
         mix["ultrachat"] = (src, tokens - writing, abstain)
@@ -689,10 +699,24 @@ def format_mean(flat: dict[str, float], family: str, metric: str) -> float | Non
 # Selection is on dev only. Floors keep a dev gain from costing refusals or reasoning.
 DEV_FALSE_REFUSAL_MAX = 0.10
 DEV_UNANS_ABSTAIN_MIN = 0.55
-FORMAT_SPREAD_MAX = 0.06
+# (family, metric, allowed change vs baseline, +1 = may not fall more than slack, -1 = may not rise more than slack)
+STAGE1_FLOORS = (
+    ("hotpot", "answerable_f1", 0.02, 1),
+    ("squad", "answerable_f1", 0.02, 1),
+)
+# Stage 2 compares against the stage-1 best (scored into the baseline file) and is stricter.
+STAGE2_FLOORS = (
+    ("synthqa_dev", "answerable_f1", 0.01, 1),
+    ("hotpot", "answerable_f1", 0.01, 1),
+    ("squad", "answerable_f1", 0.02, 1),
+    ("synthqa_dev", "false_refusal", 0.02, -1),
+    ("synthqa_test", "echo_rate", 0.01, -1),
+    ("teapot_chat", "echo_rate", 0.01, -1),
+)
 
 
-def selection(flat: dict[str, float], baseline: dict[str, float] | None) -> tuple[float | None, str]:
+def selection(flat: dict[str, float], baseline: dict[str, float] | None, stage: int | None = None) -> tuple[float | None, str]:
+    stage = STAGE if stage is None else stage
     dev_f1 = format_mean(flat, "synthqa_dev", "answerable_f1")
     if dev_f1 is None:
         return None, "no dev F1"
@@ -703,10 +727,19 @@ def selection(flat: dict[str, float], baseline: dict[str, float] | None) -> tupl
     if abstain is not None and abstain < DEV_UNANS_ABSTAIN_MIN:
         return None, f"dev unanswerable abstain {abstain:.3f} < {DEV_UNANS_ABSTAIN_MIN}"
     if baseline:
-        for family, metric, slack in (("hotpot", "answerable_f1", 0.02), ("squad", "answerable_f1", 0.02)):
+        for family, metric, slack, direction in STAGE2_FLOORS if stage >= 2 else STAGE1_FLOORS:
             now, base = format_mean(flat, family, metric), format_mean(baseline, family, metric)
-            if now is not None and base is not None and now < base - slack:
+            if now is None or base is None:
+                continue
+            if direction > 0 and now < base - slack:
                 return None, f"{family} {metric} {now:.3f} < baseline {base:.3f} - {slack}"
+            if direction < 0 and now > base + slack:
+                return None, f"{family} {metric} {now:.3f} > baseline {base:.3f} + {slack}"
+    if stage >= 2:
+        if clean.writing_abstain_flagged(flat):
+            return None, "writing abstain flagged"
+        if clean.explore_copy_flagged(flat):
+            return None, "Explore copy flagged"
     return dev_f1, "ok"
 
 
@@ -871,6 +904,9 @@ def score_baseline(device: str | None = None) -> dict[str, float]:
     model.config.reasoning_effort = 1
     model.eval()
     flat = qa_metrics(model, tokenizer, device)
+    if STAGE >= 2:
+        clean.cache_eval_holdouts()
+        flat.update(clean.score_writing_checkpoint(INIT_FROM, device=device))
     RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
     BASELINE_JSON.write_text(json.dumps({"init": INIT_FROM, "metrics": flat}, indent=2) + "\n")
     for key in sorted(flat):
@@ -896,6 +932,8 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
     clean.set_tokenizer(tokenizer)
     check_mix()
+    if STAGE >= 2:
+        clean.cache_eval_holdouts()
     if load_baseline() is None:
         raise SystemExit(f"run `python train_qa_formats.py baseline` first ({BASELINE_JSON} missing)")
     print(f" init {INIT_FROM}  lr {PEAK_LR}  budget {TOKEN_BUDGET:,}  eval every {EVAL_EVERY_TOKENS:,}")

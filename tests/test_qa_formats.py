@@ -379,7 +379,26 @@ def test_selection_gates_on_dev_refusals_and_reasoning_floors():
         return out
 
     base = flat(0.40, 0.05, 0.70, 0.50)
-    assert q.selection(flat(0.45, 0.05, 0.70, 0.50), base) == (pytest.approx(0.45), "ok")
-    assert q.selection(flat(0.50, 0.20, 0.70, 0.50), base)[0] is None
-    assert q.selection(flat(0.50, 0.05, 0.30, 0.50), base)[0] is None
-    assert q.selection(flat(0.50, 0.05, 0.70, 0.45), base)[0] is None
+    assert q.selection(flat(0.45, 0.05, 0.70, 0.50), base, stage=1) == (pytest.approx(0.45), "ok")
+    assert q.selection(flat(0.50, 0.20, 0.70, 0.50), base, stage=1)[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.30, 0.50), base, stage=1)[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.70, 0.45), base, stage=1)[0] is None
+
+    stage1_best = flat(0.50, 0.05, 0.70, 0.50)
+    assert q.selection(flat(0.385, 0.05, 0.70, 0.50), base, stage=1)[0] is not None
+    assert q.selection(flat(0.485, 0.05, 0.70, 0.50), stage1_best, stage=2)[0] is None
+    assert q.selection(flat(0.50, 0.05, 0.70, 0.50), stage1_best, stage=2)[0] is not None
+    echoing = flat(0.50, 0.05, 0.70, 0.50)
+    for fmt in CONTEXT_FORMATS:
+        stage1_best[f"synthqa_test/{fmt}/echo_rate"] = 0.01
+        echoing[f"synthqa_test/{fmt}/echo_rate"] = 0.05
+    assert "echo_rate" in q.selection(echoing, stage1_best, stage=2)[1]
+    refusing = dict(flat(0.50, 0.05, 0.70, 0.50), **{"smoltalk/smol-rewrite/train/writing_abstain": 0.02})
+    assert q.selection(refusing, stage1_best, stage=2) == (None, "writing abstain flagged")
+
+
+def test_stage2_puts_every_writing_instruction_in_the_user_turn(monkeypatch):
+    monkeypatch.setattr(q.clean, "USER_INSTR_RATE", 0.60)
+    q.use_stage2_instructions()
+    assert q.clean.USER_INSTR_RATE == 1.0
+    assert all(q.clean._use_user_instruction(f"row {i}") for i in range(200))
