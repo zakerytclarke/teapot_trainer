@@ -21,6 +21,11 @@ r=1, embedder frozen, every example fits in 2048. Never push HF main.
     QA_ARM=continue (default): init runs/init/sft-6a73e9-2m, LR 3e-5, 24M tokens
     QA_ARM=fresh: init the 63B base, LR 3e-4, 120M tokens
     QA_INIT=<path> overrides the init directory.
+
+    python train_qa_formats.py mix              print and check the mix
+    python train_qa_formats.py baseline         score the init (all families, SynthQA test included)
+    python train_qa_formats.py                  train; in-run evals leave SynthQA test out
+    python train_qa_formats.py score <ckpt>     score a chosen checkpoint once, SynthQA test included
 """
 
 from __future__ import annotations
@@ -458,8 +463,8 @@ MIX_FRESH: dict[str, tuple[object, int, bool]] = {
     "squad_unanswerable": (SQUAD_UNANS_FMT, 5_500_000, True),
     "hotpot": (HOTPOT_FMT, 12_000_000, False),
     "hotpot_hardneg": (HOTPOT_HARDNEG_FMT, 2_000_000, True),
-    "teapot_chat": (TEAPOT_FMT, 3_000_000, False),
-    "ultrachat": (ULTRACHAT, 56_000_000, False),
+    "teapot_chat": (TEAPOT_FMT, 2_000_000, False),
+    "ultrachat": (ULTRACHAT, 57_000_000, False),
     "fineweb_replay": (clean.fineweb_edu.train, 5_000_000, False),
 }
 NON_QNA = {"ultrachat", "fineweb_replay"}
@@ -667,7 +672,8 @@ def score_items(items: list[dict], preds: list[str]) -> dict[str, float]:
     return out
 
 
-def eval_families() -> list[tuple[str, callable, callable, int]]:
+def eval_families(include_test: bool = False) -> list[tuple[str, callable, callable, int]]:
+    """In-run evals leave SynthQA test out; it is scored once, by ``score``, on the chosen checkpoint."""
     def squad_rows():
         rows = list(clean.open_dataset(SQUAD_V2_VAL, streaming=False))
         rng = keyed_rng("squad-eval")
@@ -682,13 +688,15 @@ def eval_families() -> list[tuple[str, callable, callable, int]]:
         keyed_rng("hotpot-eval").shuffle(rows)
         return rows[:100]
 
-    return [
-        ("synthqa_test", lambda: synthqa_eval_rows("test"), synthqa_eval_item, 160),
+    families = [
         ("synthqa_dev", lambda: synthqa_eval_rows("dev"), synthqa_eval_item, 160),
         ("squad", squad_rows, squad_eval_item, 64),
         ("hotpot", hotpot_rows, hotpot_eval_item, 48),
         ("teapot_chat", teapot_eval_rows, teapot_eval_item, 160),
     ]
+    if include_test:
+        families.insert(0, ("synthqa_test", lambda: synthqa_eval_rows("test"), synthqa_eval_item, 160))
+    return families
 
 
 def format_mean(flat: dict[str, float], family: str, metric: str) -> float | None:
@@ -710,7 +718,7 @@ STAGE2_FLOORS = (
     ("hotpot", "answerable_f1", 0.01, 1),
     ("squad", "answerable_f1", 0.02, 1),
     ("synthqa_dev", "false_refusal", 0.02, -1),
-    ("synthqa_test", "echo_rate", 0.01, -1),
+    ("synthqa_dev", "echo_rate", 0.01, -1),
     ("teapot_chat", "echo_rate", 0.01, -1),
 )
 
@@ -743,10 +751,10 @@ def selection(flat: dict[str, float], baseline: dict[str, float] | None, stage: 
     return dev_f1, "ok"
 
 
-def qa_metrics(model, tokenizer, device, cap: int = 400) -> dict[str, float]:
+def qa_metrics(model, tokenizer, device, cap: int = 400, include_test: bool = False) -> dict[str, float]:
     """Every eval family in every context format, plus per-family means and format spread."""
     flat: dict[str, float] = {}
-    for family, load_rows, make_item, max_new in eval_families():
+    for family, load_rows, make_item, max_new in eval_families(include_test):
         rows = load_rows()
         for fmt in CONTEXT_FORMATS:
             items = [it for it in (make_item(row, fmt) for row in rows[:cap]) if it]
@@ -890,29 +898,35 @@ def build_config() -> TrainingConfig:
     )
 
 
-def score_baseline(device: str | None = None) -> dict[str, float]:
-    """Score INIT_FROM on every family and format before training. Selection floors read this."""
+def score_checkpoint(path: str, out: Path, include_test: bool, device: str | None = None) -> dict[str, float]:
     import torch
     from transformers import AutoTokenizer
     from teapottrainer.chat_formats import push_chat_format
 
     push_chat_format("smollm")
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
     clean.set_tokenizer(tokenizer)
-    model = TeapotForCausalLM.from_pretrained(INIT_FROM).to(device)
+    model = TeapotForCausalLM.from_pretrained(path).to(device)
     model.config.reasoning_effort = 1
     model.eval()
-    flat = qa_metrics(model, tokenizer, device)
+    flat = qa_metrics(model, tokenizer, device, include_test=include_test)
     if STAGE >= 2:
         clean.cache_eval_holdouts()
-        flat.update(clean.score_writing_checkpoint(INIT_FROM, device=device))
-    RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    BASELINE_JSON.write_text(json.dumps({"init": INIT_FROM, "metrics": flat}, indent=2) + "\n")
+        flat.update(clean.score_writing_checkpoint(path, device=device))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"checkpoint": path, "metrics": flat}, indent=2) + "\n")
     for key in sorted(flat):
         if "/mean/" in key or key.endswith("format_spread"):
             print(f"   {key}: {flat[key]:.3f}")
-    print(f" wrote {BASELINE_JSON}")
+    print(f" wrote {out}")
+    return flat
+
+
+def score_baseline(device: str | None = None) -> dict[str, float]:
+    """Score INIT_FROM before training, SynthQA test included. Selection floors read this."""
+    flat = score_checkpoint(INIT_FROM, BASELINE_JSON, include_test=True, device=device)
+    BASELINE_JSON.write_text(json.dumps({"init": INIT_FROM, "metrics": flat}, indent=2) + "\n")
     return flat
 
 
@@ -924,6 +938,10 @@ def main():
         return
     if sys.argv[1:] == ["mix"]:
         check_mix()
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "score":
+        path = sys.argv[2]
+        score_checkpoint(path, RUN_LOG_DIR / f"score_{Path(path).name}_stage{STAGE}.json", include_test=True)
         return
     from transformers import AutoTokenizer
     from teapottrainer.chat_formats import push_chat_format

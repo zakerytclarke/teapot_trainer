@@ -306,6 +306,11 @@ def test_teapot_holdout_is_grouped_by_query():
     assert in_group_holdout("ctx", 0.15, "a") == in_group_holdout("ctx", 0.15, "a")
 
 
+def test_in_run_evals_leave_synthqa_test_out():
+    assert "synthqa_test" not in [name for name, *_ in q.eval_families()]
+    assert [name for name, *_ in q.eval_families(include_test=True)][0] == "synthqa_test"
+
+
 def test_format_shares_follow_the_target():
     picks = Counter(pick_format(f"k{i}") for i in range(4000))
     assert abs(picks["tool"] / 4000 - 0.40) < 0.03
@@ -390,8 +395,8 @@ def test_selection_gates_on_dev_refusals_and_reasoning_floors():
     assert q.selection(flat(0.50, 0.05, 0.70, 0.50), stage1_best, stage=2)[0] is not None
     echoing = flat(0.50, 0.05, 0.70, 0.50)
     for fmt in CONTEXT_FORMATS:
-        stage1_best[f"synthqa_test/{fmt}/echo_rate"] = 0.01
-        echoing[f"synthqa_test/{fmt}/echo_rate"] = 0.05
+        stage1_best[f"synthqa_dev/{fmt}/echo_rate"] = 0.01
+        echoing[f"synthqa_dev/{fmt}/echo_rate"] = 0.05
     assert "echo_rate" in q.selection(echoing, stage1_best, stage=2)[1]
     refusing = dict(flat(0.50, 0.05, 0.70, 0.50), **{"smoltalk/smol-rewrite/train/writing_abstain": 0.02})
     assert q.selection(refusing, stage1_best, stage=2) == (None, "writing abstain flagged")
