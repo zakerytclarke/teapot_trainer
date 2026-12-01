@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -578,6 +579,33 @@ def _scale_mix(mix: dict[str, tuple], budget: int) -> dict[str, tuple]:
     return out
 
 
+def _boost_stage2_abstain(mix: dict[str, tuple]) -> dict[str, tuple]:
+    """Writing always answers. Keep abstain / (QnA+writing) at the stage-1 QnA share.
+
+    Carving 4M of UltraChat for rewrite/summarize does not change the QnA
+    abstain *ratio*, but it does add always-answer tokens. Steal leftover
+    UltraChat into SQuAD unanswerable (same RAG_SYSTEM + abstain sentence as
+    the SQuAD val that writing washed out).
+    """
+    stage1 = abstain_share(MIX_CONTINUE if ARM == "continue" else MIX_FRESH)
+    writing = sum(tokens for name, (_, tokens, _) in mix.items() if name in STAGE2_WRITING)
+    qna = sum(tokens for name, (_, tokens, _) in mix.items() if name not in NON_QNA and name not in STAGE2_WRITING)
+    abstain = sum(tokens for _, tokens, is_abstain in mix.values() if is_abstain)
+    if writing <= 0 or stage1 >= 1:
+        return mix
+    extra = int(round((stage1 * (qna + writing) - abstain) / (1.0 - stage1)))
+    if extra <= 0:
+        return mix
+    src_u, u_tokens, u_flag = mix["ultrachat"]
+    take = min(max(extra, 0), u_tokens)
+    if take <= 0:
+        return mix
+    mix["ultrachat"] = (src_u, u_tokens - take, u_flag)
+    src, tokens, flag = mix["squad_unanswerable"]
+    mix["squad_unanswerable"] = (src, tokens + take, flag)
+    return mix
+
+
 def active_mix() -> dict[str, tuple[object, int, bool]]:
     mix = dict(MIX_CONTINUE if ARM == "continue" else MIX_FRESH)
     if STAGE >= 2:
@@ -591,7 +619,7 @@ def active_mix() -> dict[str, tuple[object, int, bool]]:
         # Keep the 4M writing carve fixed; scale only QnA / leftover UltraChat.
         mix = _scale_mix(mix, qna_budget)
         mix.update(STAGE2_WRITING)
-        return mix
+        return _boost_stage2_abstain(mix)
     return _scale_mix(mix, TOKEN_BUDGET)
 
 
@@ -661,6 +689,40 @@ def synthqa_eval_rows(split: str) -> list[dict]:
             continue
         rows.append(row)
     return rows
+
+
+def synthqa_bool_rows() -> list[dict]:
+    """Held-out SynthQA boolean val from dev-split train contexts (never trained here).
+
+    No leftover train context is unused: every non-dev context already has
+    answerable rows. Official test is reserved for the one-shot final score.
+    Existing boolean questions on the context-grouped dev split are balanced
+    50/50 per template, same shape as ``hotpot_bool``.
+    """
+    buckets: dict[str, dict[str, list[dict]]] = {
+        "yn": {"pos": [], "neg": []},
+        "tf": {"pos": [], "neg": []},
+    }
+    for row in synthqa_eval_rows("dev"):
+        if synthqa_row_kind(row) != "boolean":
+            continue
+        question = _as_text(row.get("question"))
+        label = boolean_label(_as_text(row.get("answer")))
+        if not label:
+            continue
+        template = boolean_template(question)
+        gold = canonical_label(label, template)
+        side = "pos" if gold in {"Yes", "TRUE"} else "neg"
+        buckets[template][side].append(row)
+    rng = keyed_rng("synthqa-bool-eval")
+    out: list[dict] = []
+    for sides in buckets.values():
+        n = min(len(sides["pos"]), len(sides["neg"]))
+        for side in ("pos", "neg"):
+            rows = list(sides[side])
+            rng.shuffle(rows)
+            out.extend(rows[:n])
+    return out
 
 
 def synthqa_eval_item(row: dict, fmt: str) -> dict | None:
@@ -807,7 +869,7 @@ def eval_families(include_test: bool = False) -> list[tuple[str, callable, calla
         return rows[:100]
 
     def hotpot_bool_rows():
-        """Held-out Hotpot Yes/No; SynthQA dev booleans are memorized."""
+        """Held-out Hotpot Yes/No; SynthQA dev booleans are memorized for F1."""
         yes, no = [], []
         for row in clean.open_dataset(HOTPOT_VAL, streaming=False):
             gold = _hotpot_gold(row)
@@ -823,6 +885,7 @@ def eval_families(include_test: bool = False) -> list[tuple[str, callable, calla
         ("squad", squad_rows, squad_eval_item, 64),
         ("hotpot", hotpot_rows, hotpot_eval_item, 48),
         ("hotpot_bool", hotpot_bool_rows, hotpot_eval_item, 8),
+        ("synthqa_bool", synthqa_bool_rows, synthqa_eval_item, 8),
         ("teapot_chat", teapot_eval_rows, teapot_eval_item, 160),
     ]
     if include_test:
@@ -858,6 +921,8 @@ STAGE1_FLOORS = {
         ("synthqa_dev", "false_refusal", 0.03, -1),
         ("hotpot_bool", "boolean_acc", 0.02, 1),
         ("hotpot_bool", "boolean_yes_gap", 0.08, -1),
+        ("synthqa_bool", "boolean_acc", 0.02, 1),
+        ("synthqa_bool", "boolean_yes_gap", 0.08, -1),
     ),
     "fresh": (
         ("hotpot", "answerable_f1", 0.02, 1),
@@ -865,17 +930,21 @@ STAGE1_FLOORS = {
     ),
 }
 # Stage 2 compares against the stage-1 best (scored into the baseline file) and is stricter.
-# F1 slacks are the proposal §7 numbers. Echo / SQuAD FR may not rise; boolean holds
-# within the same 0.02 acc slack used in stage 1. writing_abstain is a hard flag below.
+# F1 slacks are the proposal §7 numbers. Echo / SQuAD FR may not rise; unanswerable
+# abstain may not fall more than 0.02 (writing must not teach “always answer”);
+# boolean holds within the stage-1 slacks. writing_abstain is a hard flag below.
 STAGE2_FLOORS = (
     ("synthqa_dev", "answerable_f1", 0.01, 1),
     ("hotpot", "answerable_f1", 0.01, 1),
     ("squad", "answerable_f1", 0.02, 1),
     ("synthqa_dev", "false_refusal", 0.02, -1),
     ("squad", "false_refusal", 0.0, -1),
+    ("squad", "unanswerable_abstain", 0.02, 1),
     ("synthqa_dev", "echo_rate", 0.01, -1),
     ("teapot_chat", "echo_rate", 0.01, -1),
     ("hotpot_bool", "boolean_acc", 0.02, 1),
+    ("synthqa_bool", "boolean_acc", 0.02, 1),
+    ("synthqa_bool", "boolean_yes_gap", 0.08, -1),
 )
 
 
@@ -979,11 +1048,12 @@ def _score_named_family(model, tokenizer, device, family_name: str, cap: int = 4
 
 
 def ensure_boolean_baseline(device: str | None = None) -> dict[str, float] | None:
-    """Score Hotpot Yes/No on the init without touching SynthQA test."""
+    """Score boolean val families on the init without touching SynthQA test."""
     current = load_baseline()
     if current is None:
         return None
-    if any(key.startswith("hotpot_bool/") for key in current):
+    missing = [name for name in ("hotpot_bool", "synthqa_bool") if not any(key.startswith(name + "/") for key in current)]
+    if not missing:
         return current
     import torch
     from transformers import AutoTokenizer
@@ -996,7 +1066,9 @@ def ensure_boolean_baseline(device: str | None = None) -> dict[str, float] | Non
     model = TeapotForCausalLM.from_pretrained(INIT_FROM).to(device)
     model.config.reasoning_effort = 1
     model.eval()
-    extra = _score_named_family(model, tokenizer, device, "hotpot_bool")
+    extra: dict[str, float] = {}
+    for name in missing:
+        extra.update(_score_named_family(model, tokenizer, device, name))
     current.update(extra)
     payload = json.loads(BASELINE_JSON.read_text())
     payload["metrics"] = current
@@ -1004,7 +1076,7 @@ def ensure_boolean_baseline(device: str | None = None) -> dict[str, float] | Non
     acc = current.get("hotpot_bool/mean/boolean_acc")
     pred = current.get("hotpot_bool/mean/boolean_yes_pred")
     gold = current.get("hotpot_bool/mean/boolean_yes_gold")
-    print(f" merged hotpot_bool into baseline  acc={acc}  yes_pred={pred}  yes_gold={gold}")
+    print(f" merged boolean val into baseline  hotpot_acc={acc}  yes_pred={pred}  yes_gold={gold}  synthqa_acc={current.get('synthqa_bool/mean/boolean_acc')}")
     del model
     return current
 
@@ -1064,6 +1136,8 @@ class QaFormatsTrainer(clean.CleanSftTrainer):
                 best_dir = str(Path(self.output_dir) / "checkpoints" / "sft_best_dev")
                 self._save_weights(live, tokenizer, best_dir)
                 Path(best_dir, "metrics.json").write_text(json.dumps({"step": global_step, "dev_f1": score, "metrics": flat}, indent=2) + "\n")
+            elif Path(snapshot).exists():
+                shutil.rmtree(snapshot, ignore_errors=True)
             print(f" QA_EVAL {phase_name} step {global_step} dev_f1={score if score is not None else 'gated'} ({reason}){'  BEST' if is_best else ''}")
             for key in sorted(flat):
                 if "/mean/" in key or key.endswith("format_spread"):

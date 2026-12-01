@@ -344,6 +344,7 @@ def test_in_run_evals_leave_synthqa_test_out():
     names = [name for name, *_ in q.eval_families()]
     assert "synthqa_test" not in names
     assert "hotpot_bool" in names
+    assert "synthqa_bool" in names
     assert [name for name, *_ in q.eval_families(include_test=True)][0] == "synthqa_test"
 
 
@@ -384,8 +385,20 @@ def test_stage2_keeps_the_4m_writing_carve_when_budget_shrinks(monkeypatch):
     writing = sum(tokens for name, (_, tokens, _) in mix.items() if name in q.STAGE2_WRITING)
     assert writing == 4_000_000
     assert q.mix_tokens(mix) == 8_000_000
-    assert q.abstain_share(mix) == pytest.approx(q.abstain_share(q.MIX_CONTINUE))
     assert q.clean.USER_INSTR_RATE == 1.0
+
+
+def test_stage2_keeps_qnA_abstain_share_after_writing(monkeypatch):
+    monkeypatch.setattr(q, "STAGE", 2)
+    monkeypatch.setattr(q, "TOKEN_BUDGET", 24_000_000)
+    mix = q.active_mix()
+    writing = sum(tokens for name, (_, tokens, _) in mix.items() if name in q.STAGE2_WRITING)
+    qna = sum(tokens for name, (_, tokens, _) in mix.items() if name not in q.NON_QNA and name not in q.STAGE2_WRITING)
+    abstain = sum(tokens for _, tokens, is_abstain in mix.values() if is_abstain)
+    assert writing == 4_000_000
+    assert q.mix_tokens(mix) == 24_000_000
+    assert abstain / (qna + writing) == pytest.approx(q.abstain_share(q.MIX_CONTINUE), abs=0.005)
+    assert mix["squad_unanswerable"][1] > q.MIX_CONTINUE["squad_unanswerable"][1]
 
 
 # --- scorer -----------------------------------------------------------------
@@ -488,6 +501,28 @@ def test_continue_arm_selects_on_clean_families_and_guards_dev():
     assert "squad false_refusal" in q.selection(flat(0.66, 0.31, squad_refusal=0.16, bool_acc=0.64), pick, stage=2, arm="continue")[1]
     assert "hotpot_bool boolean_acc" in q.selection(flat(0.66, 0.31, squad_refusal=0.13, bool_acc=0.60), pick, stage=2, arm="continue")[1]
     assert "squad answerable_f1" in q.selection(flat(0.63, 0.31, squad_refusal=0.13, bool_acc=0.64), pick, stage=2, arm="continue")[1]
+    low_unans = flat(0.66, 0.31, squad_refusal=0.13, bool_acc=0.64)
+    for fmt in CONTEXT_FORMATS:
+        low_unans[f"squad/{fmt}/unanswerable_abstain"] = 0.50
+    assert "squad unanswerable_abstain" in q.selection(low_unans, pick, stage=2, arm="continue")[1]
+
+
+def test_synthqa_bool_eval_is_held_out_and_balanced():
+    from collections import defaultdict
+
+    rows = q.synthqa_bool_rows()
+    assert rows
+    counts = defaultdict(Counter)
+    for row in rows:
+        context = q._as_text(row.get("context"))
+        assert q.synthqa_is_dev(context)
+        question = q._as_text(row.get("question"))
+        gold = canonical_label(boolean_label(q._as_text(row.get("answer"))), boolean_template(question))
+        counts[boolean_template(question)][gold] += 1
+    for template, labels in counts.items():
+        pos = labels.get("Yes", 0) + labels.get("TRUE", 0)
+        neg = labels.get("No", 0) + labels.get("FALSE", 0)
+        assert pos == neg and pos > 0, (template, dict(labels))
 
 
 def test_stage2_puts_every_writing_instruction_in_the_user_turn(monkeypatch):
