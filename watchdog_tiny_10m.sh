@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 5-try watchdog for the overnight ~12.6M pretrain. CUDA 0 only. Never launches train.py.
+# 5-try watchdog for the overnight ~20.0M pretrain. CUDA 0 only. Never launches train.py.
 set -u
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=0

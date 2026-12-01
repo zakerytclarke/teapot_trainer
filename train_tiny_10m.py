@@ -1,10 +1,11 @@
-"""Overnight ~13.4M SmolLM2-style pretrain on CUDA 0.
+"""Overnight ~20.0M SmolLM2-style pretrain on CUDA 0.
 
 Same tokenizer and 40/15/15/10/10/10 mix as the 66B 2191bc pretrain
-(pretrain_63000018944tok). h=128, 16 layers, GQA 2/1, SwiGLU 1024 so FFN
-params equal tied embeddings (6.29M each). Total 13.37M. Overtrain to 7.5B
-tokens (~785 tok/param) so pretrain plus 20% SQuAD probes finish around 7:00–7:30 AM ET Dec 1.
-No Hugging Face publish. Do not edit train.py.
+(pretrain_63000018944tok). h=160, 18 layers, GQA 5/1, SwiGLU 1280 so FFN
+params (11.06M) exceed tied embeddings (7.86M). Total 20.04M. Overtrain to
+8.4B tokens (~419 tok/param) so pretrain plus 20% SQuAD/teapot-chat/SynthQA
+probes finish around 7:00–7:30 AM ET Dec 1. No Hugging Face publish.
+Do not edit train.py.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from teapottrainer import (
     ModelConfig,
     SQUAD_V2_ANSWERABLE,
     SQUAD_V2_UNANSWERABLE,
+    SYNTHQA,
+    SYNTHQA_TEST,
     TeapotForCausalLM,
     TeapotTrainer,
     TrainingConfig,
@@ -34,7 +37,10 @@ from teapottrainer import (
     infiwebmath,
     squad_v2,
     stack_edu,
+    teapot_chat,
 )
+from teapottrainer.formatting import ABSTAIN_TEXT, format_synthqa
+from teapottrainer.metrics import is_abstention
 from teapottrainer.modeling_teapot import llama_parameter_count, SMOLLM_VOCAB_SIZE
 from teapottrainer.phases import fork_phase
 
@@ -43,18 +49,23 @@ REPORT_PATH = Path(
     "/run/user/1000/cursor_agent_stores/bc-db536fae-b41c-44bd-8d6f-169599c115c4/files/docs/tiny-10m-pretrain.md"
 )
 
-HIDDEN = 128
-LAYERS = 16
-HEADS = 2
+HIDDEN = 160
+LAYERS = 18
+HEADS = 5
 KV_HEADS = 1
-FF = 1024
+FF = 1280
 SEQ_LEN = 2048
 LM_PARAMS = llama_parameter_count(SMOLLM_VOCAB_SIZE, HIDDEN, LAYERS, HEADS, KV_HEADS, FF)
 EMBED_PARAMS = SMOLLM_VOCAB_SIZE * HIDDEN
 FFN_PARAMS = LAYERS * 3 * HIDDEN * FF
 ATTN_PARAMS = LAYERS * (HIDDEN * HIDDEN + 2 * HIDDEN * KV_HEADS * (HIDDEN // HEADS) + HIDDEN * HIDDEN)
-TOKEN_BUDGET = 10_500_000_000
+TOKEN_BUDGET = 8_400_000_000
 SFT_TOKENS = 2_000_000
+SQUAD_ANS_TOKENS = 600_000
+SQUAD_UNANS_TOKENS = 200_000
+SYNTHQA_ANS_TOKENS = 600_000
+SYNTHQA_UNANS_TOKENS = 200_000
+TEAPOT_TOKENS = 400_000
 PRETRAIN_LR = 6e-3
 SFT_LR = 3e-4
 BATCH_SIZE = 32
@@ -62,19 +73,62 @@ SFT_BATCH_SIZE = 8
 GRAD_ACCUM = 4
 
 
-def set_reasoning_effort_tiny10m_r1(model, phase: str) -> None:
+def set_reasoning_effort_tiny20m_r1(model, phase: str) -> None:
     model.config.reasoning_effort = 1
 
 
-def freeze_embedder_tiny10m_r1(model, phase: str) -> None:
+def freeze_embedder_tiny20m_r1(model, phase: str) -> None:
     embedder = getattr(model, "embedder", None)
-    if embedder is None or getattr(model, "_tiny10m_embedder_frozen", False):
+    if embedder is None or getattr(model, "_tiny20m_embedder_frozen", False):
         return
     for param in embedder.parameters():
         param.requires_grad = False
-    model._tiny10m_embedder_frozen = True
+    model._tiny20m_embedder_frozen = True
     n_params = sum(param.numel() for param in embedder.parameters())
     print(f" Frozen teapotembedding ({n_params:,} params). LM-only train {LM_PARAMS:,}.")
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
+
+
+def format_synthqa_noleak_ans_tiny20m(row: dict) -> tuple[str, str] | None:
+    """Answerable SynthQA, no JSON, no apology golds."""
+    if row.get("type") == "json":
+        return None
+    answer = _as_text(row.get("answer"))
+    if row.get("type") == "unanswerable" or not answer or is_abstention(answer):
+        return None
+    return format_synthqa(row)
+
+
+def format_synthqa_noleak_unans_tiny20m(row: dict) -> tuple[str, str] | None:
+    """Unanswerable + apology golds only. JSON dropped. Canonical abstain gold."""
+    if row.get("type") == "json":
+        return None
+    answer = _as_text(row.get("answer"))
+    if row.get("type") != "unanswerable" and answer and not is_abstention(answer):
+        return None
+    cloned = dict(row)
+    cloned["type"] = "unanswerable"
+    cloned["answer"] = ABSTAIN_TEXT
+    return format_synthqa(cloned)
+
+
+def format_synthqa_noleak_eval_tiny20m(row: dict) -> tuple[str, str] | None:
+    """Eval drops JSON so answerable_f1 is the no-json headline."""
+    if row.get("type") == "json":
+        return None
+    return format_synthqa(row)
+
+
+SYNTHQA_PROBE_ANS = SYNTHQA.formatted(format_synthqa_noleak_ans_tiny20m)
+SYNTHQA_PROBE_UNANS = SYNTHQA.formatted(format_synthqa_noleak_unans_tiny20m)
+SYNTHQA_PROBE_EVAL = SYNTHQA_TEST.formatted(format_synthqa_noleak_eval_tiny20m)
 
 
 def _mix(total: int) -> list[DatasetSpec]:
@@ -126,13 +180,22 @@ def _append_probe(trainer, checkpoint_name: str) -> None:
     )
     pre_f1 = _metric(pre_metrics, "squad_v2/validation/answerable_f1")
     pre_em = _metric(pre_metrics, "squad_v2/validation/answerable_em")
+    synth_f1 = _metric(
+        sft_metrics,
+        "synthqa/test/answerable_f1_no_json",
+        "synthqa/test/answerable_f1",
+    )
+    synth_fr = _metric(sft_metrics, "synthqa/test/answerable_abstain")
+    chat_f1 = _metric(sft_metrics, "teapot-chat/train/chat_f1")
     line = (
         f"| {checkpoint_name} | {now} | "
         f"{_fmt(train_stats.get('last_loss'))} | "
         f"{_fmt(fw_loss)} | {_fmt(fw_ppl)} | "
         f"{_fmt(squad_loss)} / {_fmt(pre_f1)}/{_fmt(pre_em)} | "
         f"{_fmt(stats.get('last_loss'))} | "
-        f"{_fmt(squad_f1)}/{_fmt(squad_em)} |"
+        f"{_fmt(squad_f1)}/{_fmt(squad_em)} | "
+        f"{_fmt(synth_f1)} / {_fmt(synth_fr)} | "
+        f"{_fmt(chat_f1)} |"
     )
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.is_file() else ""
@@ -156,8 +219,8 @@ def _fmt(value) -> str:
 _SQUAD_FORK = None
 
 
-def probe_squad_sft_tiny10m(trainer, model, tokenizer, checkpoint_name, step) -> None:
-    """Short SQuAD-only SFT copy. Shrinks batch so the live pretrain model still fits."""
+def probe_sft_tiny20m(trainer, model, tokenizer, checkpoint_name, step) -> None:
+    """Short SQuAD + teapot-chat + SynthQA (no JSON) SFT copy. Batch 8 so pretrain still fits."""
     old_bs = trainer.config.batch_size
     trainer.config.batch_size = SFT_BATCH_SIZE
     try:
@@ -174,14 +237,21 @@ def build_config() -> TrainingConfig:
         name="sft",
         token_budget=SFT_TOKENS,
         datasets=[
-            DatasetSpec(source=SQUAD_V2_ANSWERABLE, target_tokens=1_500_000, weight=1.0),
-            DatasetSpec(source=SQUAD_V2_UNANSWERABLE, target_tokens=500_000, weight=1.0),
+            DatasetSpec(source=SQUAD_V2_ANSWERABLE, target_tokens=SQUAD_ANS_TOKENS, weight=1.0),
+            DatasetSpec(source=SQUAD_V2_UNANSWERABLE, target_tokens=SQUAD_UNANS_TOKENS, weight=1.0),
+            DatasetSpec(source=SYNTHQA_PROBE_ANS, target_tokens=SYNTHQA_ANS_TOKENS, weight=1.0),
+            DatasetSpec(source=SYNTHQA_PROBE_UNANS, target_tokens=SYNTHQA_UNANS_TOKENS, weight=1.0),
+            DatasetSpec(source=teapot_chat.train, target_tokens=TEAPOT_TOKENS, weight=1.0),
         ],
-        eval_datasets=[DatasetSpec(source=squad_v2.validation, target_tokens=200_000)],
+        eval_datasets=[
+            DatasetSpec(source=squad_v2.validation, target_tokens=200_000),
+            DatasetSpec(source=SYNTHQA_PROBE_EVAL, target_tokens=200_000),
+            DatasetSpec(source=teapot_chat.train, target_tokens=200_000),
+        ],
         lr=SFT_LR,
         compile=False,
         checkpoint=CheckpointRule(every_tokens=0, every_percent=100.0),
-        before_batch=[set_reasoning_effort_tiny10m_r1, freeze_embedder_tiny10m_r1],
+        before_batch=[set_reasoning_effort_tiny20m_r1, freeze_embedder_tiny20m_r1],
         fork=True,
         fork_required=True,
         fork_from="latest",
@@ -191,7 +261,7 @@ def build_config() -> TrainingConfig:
         save=False,
     )
     _SQUAD_FORK = fork_phase(squad_probe)
-    probe_hook = probe_squad_sft_tiny10m
+    probe_hook = probe_sft_tiny20m
     return TrainingConfig(
         model=ModelConfig(
             model_type="custom",
@@ -216,7 +286,7 @@ def build_config() -> TrainingConfig:
                 lr=PRETRAIN_LR,
                 compile=True,
                 checkpoint=checkpoints,
-                before_batch=[set_reasoning_effort_tiny10m_r1, freeze_embedder_tiny10m_r1],
+                before_batch=[set_reasoning_effort_tiny20m_r1, freeze_embedder_tiny20m_r1],
                 on_checkpoint=[probe_hook],
                 on_complete=[probe_hook],
                 task_eval=False,
@@ -238,7 +308,7 @@ def build_config() -> TrainingConfig:
 def main():
     tok_per_param = TOKEN_BUDGET / LM_PARAMS
     print(
-        f" tiny-10m LM params {LM_PARAMS:,} ({LM_PARAMS/1e6:.2f}M)  "
+        f" tiny-20m LM params {LM_PARAMS:,} ({LM_PARAMS/1e6:.2f}M)  "
         f"budget {TOKEN_BUDGET:,}  {tok_per_param:.0f} tok/param",
         flush=True,
     )
@@ -257,13 +327,13 @@ def main():
     trainer.eval_example_cap = 200
     trainer.lm_eval_batches = 32
     print(f"Run directory: {trainer.output_dir}", flush=True)
-    print(f"Deadline 08:00 ET 2026-12-01. No Hub publish.", flush=True)
+    print(f"Deadline 07:30 ET 2026-12-01. No Hub publish.", flush=True)
     now = datetime.now(ET)
-    for speed in (300_000, 290_000, 270_000):
+    for speed in (270_000, 250_000, 230_000):
         hours = TOKEN_BUDGET / speed / 3600
-        eta = now + timedelta(hours=hours)
+        eta = now + timedelta(hours=hours + 1.0)
         print(
-            f" ETA at {speed:,.0f} tok/s: {hours:.2f}h pretrain -> {eta.strftime('%Y-%m-%d %H:%M ET')}",
+            f" ETA at {speed:,.0f} tok/s +1.0h probes: {hours:.2f}h pretrain -> {eta.strftime('%Y-%m-%d %H:%M ET')}",
             flush=True,
         )
     trainer.train(fresh=False)
