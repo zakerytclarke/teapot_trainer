@@ -56,6 +56,14 @@ def _synth_row(question, answer, kind, context=DOC):
     return {"context": context, "question": question, "answer": answer, "type": kind}
 
 
+def _pair_shape(prompt: str) -> str:
+    if "<|im_start|>tool" in prompt:
+        return "tool"
+    if prompt.count("<|im_start|>user") == 2:
+        return "separate"
+    return "inline"
+
+
 def _train_side_doc():
     for i in range(200):
         doc = DOC + f"\n\nRef {i}."
@@ -234,7 +242,7 @@ def test_answerable_rows_come_out_in_all_three_formats(char_fit, smollm):
     row = _synth_row("What is the hourly wage?", "The hourly wage is $18.", "qa", _train_side_doc())
     pairs = q.format_synthqa_answerable_fmt(row)
     assert len(pairs) == 3
-    shapes = {("tool" if "<|im_start|>tool" in p else "separate" if p.count("<|im_start|>user") == 2 else "inline") for p, _ in pairs}
+    shapes = {_pair_shape(p) for p, _ in pairs}
     assert shapes == set(CONTEXT_FORMATS)
     assert all(answer == "The hourly wage is $18." for _, answer in pairs)
 
@@ -256,9 +264,27 @@ def test_boolean_minority_label_is_resampled(char_fit, smollm):
     doc = _train_side_doc()
     no_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "no", "boolean", doc)) or []) for i in range(60)]
     yes_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or []) for i in range(60)]
-    assert sum(yes_copies) == 60 and sum(no_copies) == 180
+    # 3 formats × (Yes once, No ×3 under the 30/10 fixture counts)
+    assert sum(yes_copies) == 180 and sum(no_copies) == 540
+    yes_shapes = Counter()
+    for i in range(60):
+        for prompt, answer in q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or []:
+            yes_shapes[_pair_shape(prompt)] += 1
+            assert answer == "Yes"
+    assert yes_shapes["tool"] == yes_shapes["separate"] == yes_shapes["inline"] == 60
     pairs = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "true", "boolean", doc))
-    assert [answer for _, answer in pairs] == ["TRUE"]
+    assert {answer for _, answer in pairs} == {"TRUE"}
+    assert {_pair_shape(p) for p, _ in pairs} == set(CONTEXT_FORMATS)
+
+
+def test_boolean_gold_matches_question_framing(char_fit, smollm):
+    doc = _train_side_doc()
+    yn = q.format_synthqa_boolean_fmt(_synth_row("Is the wage $18? (Yes/No)", "true", "boolean", doc))
+    tf = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "no", "boolean", doc))
+    assert yn and {_pair_shape(p) for p, _ in yn} == set(CONTEXT_FORMATS)
+    assert all(answer == "Yes" for _, answer in yn)
+    assert tf and {_pair_shape(p) for p, _ in tf} == set(CONTEXT_FORMATS)
+    assert all(answer == "FALSE" for _, answer in tf)
 
 
 def test_chunk_removed_near_miss_drops_the_answer(char_fit, smollm):
@@ -294,7 +320,8 @@ def test_hotpot_keeps_every_supporting_paragraph(char_fit, smollm):
         "supporting_facts": {"title": ["Ed Wood", "Scott Derrickson"], "sent_id": [0, 0]},
     }
     pairs = q.format_hotpot_fmt(row)
-    assert len(pairs) == 2 and {answer for _, answer in pairs} == {"Yes"}
+    assert len(pairs) == 3 and {answer for _, answer in pairs} == {"Yes"}
+    assert {_pair_shape(p) for p, _ in pairs} == set(CONTEXT_FORMATS)
     assert all("Ed Wood\n" in p and "Scott Derrickson\n" in p for p, _ in pairs)
 
 
@@ -326,6 +353,10 @@ def test_mixes_fill_the_budget_and_cap_abstain():
         assert q.mix_tokens(mix) == budget
         assert 0.10 <= q.abstain_share(mix) <= q.MAX_ABSTAIN_SHARE
         assert "synthqa_json" not in mix and not any("json" in name for name in mix)
+    scaled = q._scale_mix(q.MIX_CONTINUE, 8_000_000)
+    assert q.mix_tokens(scaled) == 8_000_000
+    assert 0.10 <= q.abstain_share(scaled) <= q.MAX_ABSTAIN_SHARE
+    assert scaled["synthqa_boolean"][1] > scaled["squad_unanswerable"][1] * 0.4
     writing = sum(tokens for _, tokens, _ in q.STAGE2_WRITING.values())
     stage2 = dict(q.MIX_CONTINUE)
     src, tokens, flag = stage2["ultrachat"]

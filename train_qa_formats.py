@@ -21,6 +21,7 @@ r=1, embedder frozen, every example fits in 2048. Never push HF main.
     QA_ARM=continue (default): init runs/init/sft-6a73e9-2m, LR 3e-5, 24M tokens
     QA_ARM=fresh: init the 63B base, LR 3e-4, 120M tokens
     QA_INIT=<path> overrides the init directory.
+    QA_LR, QA_TOKENS, QA_EVAL_EVERY override the arm defaults (mix scales to QA_TOKENS).
 
     python train_qa_formats.py mix              print and check the mix
     python train_qa_formats.py baseline         score the init (all families, SynthQA test included)
@@ -94,9 +95,16 @@ if ARM not in {"continue", "fresh"}:
 CONTINUE_INIT = "runs/init/sft-6a73e9-2m"  # huggingface-cli download teapotai/teapot1 --revision sft-6a73e9-2m
 FRESH_INIT = "runs/teapot-SmolLM2-135M-2191bc/checkpoints/pretrain_63000018944tok"
 INIT_FROM = os.environ.get("QA_INIT") or (CONTINUE_INIT if ARM == "continue" else FRESH_INIT)
-PEAK_LR = 3e-5 if ARM == "continue" else 3e-4
-TOKEN_BUDGET = 24_000_000 if ARM == "continue" else 120_000_000
-EVAL_EVERY_TOKENS = 4_000_000 if ARM == "continue" else 20_000_000
+
+
+def _env_num(name: str, default, cast):
+    raw = os.environ.get(name)
+    return cast(raw) if raw not in (None, "") else default
+
+
+PEAK_LR = _env_num("QA_LR", 3e-5 if ARM == "continue" else 3e-4, float)
+TOKEN_BUDGET = _env_num("QA_TOKENS", 24_000_000 if ARM == "continue" else 120_000_000, int)
+EVAL_EVERY_TOKENS = _env_num("QA_EVAL_EVERY", 4_000_000 if ARM == "continue" else 20_000_000, int)
 
 FORMAT_SHARES = dict(DEFAULT_FORMAT_SHARES)
 QUESTION_NOISE_RATE = 0.20
@@ -233,14 +241,25 @@ def format_synthqa_answerable_fmt(row: dict):
 
 
 def format_synthqa_boolean_fmt(row: dict):
-    """Label-only golds, minority label resampled so each template comes out 50/50."""
+    """Label-only golds whose wording matches the question (Yes/No vs TRUE/FALSE).
+
+    Every format sees the row. Minority labels are resampled *inside* each
+    format so Yes/No and TRUE/FALSE stay 50/50 per template per shape.
+    Using extra formats as the copy count dumped No/FALSE into every shape
+    while Yes/TRUE stayed in one, which is a constant-answer bias on eval.
+    """
     if synthqa_is_dev(_as_text(row.get("context"))) or synthqa_row_kind(row) != "boolean":
         return None
     question = _as_text(row.get("question"))
     template = boolean_template(question)
     gold = canonical_label(boolean_label(_as_text(row.get("answer"))), template)
-    copies = balance_copies(gold, synthqa_label_counts().get(template, {}), question)
-    return _synthqa_pairs(row, gold, max(copies, 1), salt="sq-bool")
+    copies = max(balance_copies(gold, synthqa_label_counts().get(template, {}), question), 1)
+    pairs = []
+    for i in range(copies):
+        batch = _synthqa_pairs(row, gold, len(CONTEXT_FORMATS), salt=f"sq-bool|{i}")
+        if batch:
+            pairs.extend(batch)
+    return pairs or None
 
 
 def format_synthqa_unanswerable_fmt(row: dict):
@@ -341,13 +360,13 @@ def _hotpot_gold(row: dict) -> str:
 
 
 def format_hotpot_fmt(row: dict):
-    """Each Hotpot paragraph is a chunk, in keyed order. Yes/No rows are emitted in two formats."""
+    """Each Hotpot paragraph is a chunk, in keyed order. Yes/No rows go out in all three formats."""
     supporting, distractors = hotpot_blocks(row)
     question = str(row.get("question") or "").strip()
     answer = _hotpot_gold(row)
     if not supporting or not question or not answer:
         return None
-    n_formats = 2 if answer in {"Yes", "No"} else 1
+    n_formats = len(CONTEXT_FORMATS) if answer in {"Yes", "No"} else 1
     pairs = []
     for i, fmt in enumerate(formats_for("hotpot|" + question, n_formats)):
         key = f"hotpot|{question}|{fmt}|{i}"
@@ -443,8 +462,8 @@ ULTRACHAT = clean.ULTRACHAT_FIT
 # Token targets. Examples per pass, passes and row counts are in the proposal (§2).
 # Abstain families (third field True) are held under MAX_ABSTAIN_SHARE of QnA tokens.
 MIX_CONTINUE: dict[str, tuple[object, int, bool]] = {
-    "synthqa_answerable": (SYNTHQA_ANS_FMT, 6_000_000, False),
-    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_000_000, False),
+    "synthqa_answerable": (SYNTHQA_ANS_FMT, 5_800_000, False),
+    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_200_000, False),
     "synthqa_unanswerable": (SYNTHQA_UNANS_FMT, 600_000, True),
     "squad_answerable": (SQUAD_ANS_FMT, 3_800_000, False),
     "squad_short": (SQUAD_SHORT_FMT, 600_000, False),
@@ -487,6 +506,22 @@ def use_stage2_instructions() -> None:
     clean.USER_INSTR_RATE = 1.0
 
 
+def _scale_mix(mix: dict[str, tuple], budget: int) -> dict[str, tuple]:
+    """Keep family shares when QA_TOKENS is shorter than the recipe mix."""
+    used = sum(tokens for _, tokens, _ in mix.values())
+    if used == budget:
+        return mix
+    if used <= 0:
+        raise ValueError("mix is empty")
+    out = {name: (src, int(round(tokens * budget / used)), flag) for name, (src, tokens, flag) in mix.items()}
+    drift = budget - sum(t for _, t, _ in out.values())
+    if drift:
+        name = max(out, key=lambda n: out[n][1])
+        src, tokens, flag = out[name]
+        out[name] = (src, tokens + drift, flag)
+    return out
+
+
 def active_mix() -> dict[str, tuple[object, int, bool]]:
     mix = dict(MIX_CONTINUE if ARM == "continue" else MIX_FRESH)
     if STAGE >= 2:
@@ -495,7 +530,7 @@ def active_mix() -> dict[str, tuple[object, int, bool]]:
         src, tokens, abstain = mix["ultrachat"]
         mix["ultrachat"] = (src, tokens - writing, abstain)
         mix.update(STAGE2_WRITING)
-    return mix
+    return _scale_mix(mix, TOKEN_BUDGET)
 
 
 def mix_tokens(mix: dict | None = None) -> int:
