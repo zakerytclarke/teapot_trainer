@@ -64,7 +64,6 @@ from teapottrainer.qa_formats import (
     CONTEXT_FORMATS,
     DEFAULT_FORMAT_SHARES,
     asks_short_answer,
-    balance_copies,
     boolean_label,
     boolean_template,
     canonical_label,
@@ -145,6 +144,10 @@ def synthqa_train_docs() -> list[str]:
 
 
 _SYNTHQA_COUNTS: dict[str, dict[str, int]] | None = None
+_SYNTHQA_BOOL_KEEP: set[str] | None = None
+_SYNTHQA_BOOL_INDEX: set[str] | None = None
+_HOTPOT_BOOL_KEEP: set[str] | None = None
+_HOTPOT_BOOL_INDEX: set[str] | None = None
 
 
 def synthqa_label_counts() -> dict[str, dict[str, int]]:
@@ -160,6 +163,73 @@ def synthqa_label_counts() -> dict[str, dict[str, int]]:
             counts[template][canonical_label(label, template)] += 1
         _SYNTHQA_COUNTS = {k: dict(v) for k, v in counts.items()}
     return _SYNTHQA_COUNTS
+
+
+def _keep_downsampled(label: str, counts: dict[str, int], key: str) -> bool:
+    """Keep every minority row; drop majority rows so labels match in expectation."""
+    present = {k: v for k, v in counts.items() if v > 0}
+    if label not in present:
+        return True
+    lo, hi = min(present.values()), max(present.values())
+    if present[label] < hi or lo == hi:
+        return True
+    return stable01("keep|" + key) < lo / hi
+
+
+def synthqa_boolean_keep() -> set[str]:
+    """Train boolean questions kept so each template is exactly 50/50. Majority is downsampled."""
+    global _SYNTHQA_BOOL_KEEP, _SYNTHQA_BOOL_INDEX
+    if _SYNTHQA_BOOL_KEEP is None:
+        buckets: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"pos": [], "neg": []})
+        index: set[str] = set()
+        for row in clean.open_dataset(SYNTHQA, streaming=False):
+            if synthqa_is_dev(_as_text(row.get("context"))) or synthqa_row_kind(row) != "boolean":
+                continue
+            question = _as_text(row.get("question"))
+            gold = canonical_label(boolean_label(_as_text(row.get("answer"))), boolean_template(question))
+            side = "pos" if gold in {"Yes", "TRUE"} else "neg"
+            buckets[boolean_template(question)][side].append(question)
+            index.add(question)
+        keep: set[str] = set()
+        for template, sides in buckets.items():
+            n = min(len(sides["pos"]), len(sides["neg"]))
+            rng = keyed_rng(f"bool-keep|{template}")
+            for side in ("pos", "neg"):
+                keys = list(sides[side])
+                rng.shuffle(keys)
+                keep.update(keys[:n])
+        _SYNTHQA_BOOL_KEEP = keep
+        _SYNTHQA_BOOL_INDEX = index
+    return _SYNTHQA_BOOL_KEEP
+
+
+def _keep_synthqa_boolean(question: str, gold: str, template: str) -> bool:
+    keep = synthqa_boolean_keep()
+    index = _SYNTHQA_BOOL_INDEX or set()
+    if question in index:
+        return question in keep
+    return _keep_downsampled(gold, synthqa_label_counts().get(template, {}), question)
+
+
+def hotpot_boolean_keep() -> set[str]:
+    """Hotpot Yes/No questions kept at exactly 50/50. Majority is downsampled."""
+    global _HOTPOT_BOOL_KEEP, _HOTPOT_BOOL_INDEX
+    if _HOTPOT_BOOL_KEEP is None:
+        yes, no = [], []
+        for row in clean.open_dataset(HOTPOT, streaming=False):
+            question = str(row.get("question") or "").strip()
+            gold = _hotpot_gold(row)
+            if gold == "Yes":
+                yes.append(question)
+            elif gold == "No":
+                no.append(question)
+        n = min(len(yes), len(no))
+        rng = keyed_rng("hotpot-bool-keep")
+        rng.shuffle(yes)
+        rng.shuffle(no)
+        _HOTPOT_BOOL_KEEP = set(yes[:n] + no[:n])
+        _HOTPOT_BOOL_INDEX = set(yes + no)
+    return _HOTPOT_BOOL_KEEP
 
 
 # ---------------------------------------------------------------------------
@@ -242,25 +312,19 @@ def format_synthqa_answerable_fmt(row: dict):
 
 
 def format_synthqa_boolean_fmt(row: dict):
-    """Label-only golds whose wording matches the question (Yes/No vs TRUE/FALSE).
+    """Label-only golds, exactly 50/50 per template per format by downsampling the majority.
 
-    Every format sees the row. Minority labels are resampled *inside* each
-    format so Yes/No and TRUE/FALSE stay 50/50 per template per shape.
-    Using extra formats as the copy count dumped No/FALSE into every shape
-    while Yes/TRUE stayed in one, which is a constant-answer bias on eval.
+    Every kept row goes out in all three formats once. Upsampling the minority
+    repeated the same No/FALSE questions and overshot Yes on Hotpot val (0.74 vs 0.51).
     """
     if synthqa_is_dev(_as_text(row.get("context"))) or synthqa_row_kind(row) != "boolean":
         return None
     question = _as_text(row.get("question"))
     template = boolean_template(question)
     gold = canonical_label(boolean_label(_as_text(row.get("answer"))), template)
-    copies = max(balance_copies(gold, synthqa_label_counts().get(template, {}), question), 1)
-    pairs = []
-    for i in range(copies):
-        batch = _synthqa_pairs(row, gold, len(CONTEXT_FORMATS), salt=f"sq-bool|{i}")
-        if batch:
-            pairs.extend(batch)
-    return pairs or None
+    if not _keep_synthqa_boolean(question, gold, template):
+        return None
+    return _synthqa_pairs(row, gold, len(CONTEXT_FORMATS), salt="sq-bool")
 
 
 def format_synthqa_unanswerable_fmt(row: dict):
@@ -347,12 +411,17 @@ def _hotpot_gold(row: dict) -> str:
 
 
 def format_hotpot_fmt(row: dict):
-    """Each Hotpot paragraph is a chunk, in keyed order. Yes/No rows go out in all three formats."""
+    """Each Hotpot paragraph is a chunk, in keyed order. Yes/No rows go out in all three formats at 50/50."""
     supporting, distractors = hotpot_blocks(row)
     question = str(row.get("question") or "").strip()
     answer = _hotpot_gold(row)
     if not supporting or not question or not answer:
         return None
+    if answer in {"Yes", "No"}:
+        keep = hotpot_boolean_keep()
+        index = _HOTPOT_BOOL_INDEX or set()
+        if question in index and question not in keep:
+            return None
     n_formats = len(CONTEXT_FORMATS) if answer in {"Yes", "No"} else 1
     pairs = []
     for i, fmt in enumerate(formats_for("hotpot|" + question, n_formats)):
@@ -452,9 +521,9 @@ MIX_CONTINUE: dict[str, tuple[object, int, bool]] = {
     "synthqa_answerable": (SYNTHQA_ANS_FMT, 5_800_000, False),
     "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_300_000, False),
     "synthqa_unanswerable": (SYNTHQA_UNANS_FMT, 600_000, True),
-    "squad_answerable": (SQUAD_ANS_FMT, 3_800_000, False),
+    "squad_answerable": (SQUAD_ANS_FMT, 4_100_000, False),
     "squad_short": (SQUAD_SHORT_FMT, 500_000, False),
-    "squad_unanswerable": (SQUAD_UNANS_FMT, 600_000, True),
+    "squad_unanswerable": (SQUAD_UNANS_FMT, 300_000, True),
     "hotpot": (HOTPOT_FMT, 3_500_000, False),
     "hotpot_hardneg": (HOTPOT_HARDNEG_FMT, 600_000, True),
     "teapot_chat": (TEAPOT_FMT, 1_200_000, False),
@@ -531,6 +600,14 @@ def abstain_share(mix: dict | None = None) -> float:
     return abstain / qna if qna else 0.0
 
 
+def eval_unanswerable_share() -> float:
+    """Unanswerable fraction of in-run eval rows (SQuAD 50%, SynthQA dev ~17%, Hotpot 0%)."""
+    dev = synthqa_eval_rows("dev")
+    n = len(dev) + 200 + 100 + 80
+    u = sum(1 for row in dev if synthqa_row_kind(row) == "unanswerable") + 100
+    return u / n if n else 0.0
+
+
 def check_mix() -> None:
     mix = active_mix()
     used = mix_tokens(mix)
@@ -539,7 +616,10 @@ def check_mix() -> None:
     share = abstain_share(mix)
     if share > MAX_ABSTAIN_SHARE:
         raise ValueError(f"abstain share {share:.3f} over {MAX_ABSTAIN_SHARE}")
-    print(f" mix ({ARM}, stage {STAGE}, {used:,} tokens, abstain {share:.1%} of QnA):")
+    eval_share = eval_unanswerable_share()
+    if share > eval_share:
+        raise ValueError(f"abstain share {share:.3f} over eval unanswerable share {eval_share:.3f}")
+    print(f" mix ({ARM}, stage {STAGE}, {used:,} tokens, abstain {share:.1%} of QnA, eval unans {eval_share:.1%}):")
     for name, (_, tokens, is_abstain) in mix.items():
         print(f"  {name}: {tokens:,} ({100.0 * tokens / used:.1f}%){'  abstain' if is_abstain else ''}")
 

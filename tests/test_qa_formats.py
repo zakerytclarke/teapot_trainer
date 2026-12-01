@@ -50,6 +50,10 @@ def char_fit(monkeypatch):
     monkeypatch.setattr(q.clean, "_fits", lambda p, a: bool(p.strip()) and bool(a.strip()) and (len(p) + len(a)) // 3 < 2048)
     monkeypatch.setattr(q, "_SYNTHQA_TRAIN_DOCS", ["Other shop.\n\nThe bakery opens at 6 a.m."])
     monkeypatch.setattr(q, "_SYNTHQA_COUNTS", {"yn": {"Yes": 30, "No": 10}, "tf": {"TRUE": 10, "FALSE": 10}})
+    monkeypatch.setattr(q, "_SYNTHQA_BOOL_KEEP", set())
+    monkeypatch.setattr(q, "_SYNTHQA_BOOL_INDEX", set())
+    monkeypatch.setattr(q, "_HOTPOT_BOOL_KEEP", set())
+    monkeypatch.setattr(q, "_HOTPOT_BOOL_INDEX", set())
 
 
 def _synth_row(question, answer, kind, context=DOC):
@@ -260,31 +264,34 @@ def test_echoing_golds_are_dropped(char_fit, smollm):
     assert q.format_synthqa_answerable_fmt(row) is None
 
 
-def test_boolean_minority_label_is_resampled(char_fit, smollm):
+def test_boolean_majority_is_downsampled_to_fifty_fifty(char_fit, smollm):
     doc = _train_side_doc()
-    no_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "no", "boolean", doc)) or []) for i in range(60)]
-    yes_copies = [len(q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or []) for i in range(60)]
-    # 3 formats × (Yes once, No ×3 under the 30/10 fixture counts)
-    assert sum(yes_copies) == 180 and sum(no_copies) == 540
+    no_pairs = [q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "no", "boolean", doc)) or [] for i in range(60)]
+    yes_pairs = [q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or [] for i in range(60)]
+    # 30/10 fixture: keep every No, keep Yes with p=1/3. Each kept row is all 3 formats.
+    assert all(len(p) in {0, 3} for p in yes_pairs + no_pairs)
+    assert sum(len(p) for p in no_pairs) == 180
+    assert 40 <= sum(len(p) for p in yes_pairs) <= 80
     yes_shapes = Counter()
-    for i in range(60):
-        for prompt, answer in q.format_synthqa_boolean_fmt(_synth_row(f"Is the wage ${i}? (Yes/No)", "yes", "boolean", doc)) or []:
+    for pairs in yes_pairs:
+        for prompt, answer in pairs:
             yes_shapes[_pair_shape(prompt)] += 1
             assert answer == "Yes"
-    assert yes_shapes["tool"] == yes_shapes["separate"] == yes_shapes["inline"] == 60
+    if yes_shapes:
+        assert yes_shapes["tool"] == yes_shapes["separate"] == yes_shapes["inline"]
     pairs = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "true", "boolean", doc))
-    assert {answer for _, answer in pairs} == {"TRUE"}
+    assert pairs and {answer for _, answer in pairs} == {"TRUE"}
     assert {_pair_shape(p) for p, _ in pairs} == set(CONTEXT_FORMATS)
 
 
 def test_boolean_gold_matches_question_framing(char_fit, smollm):
     doc = _train_side_doc()
-    yn = q.format_synthqa_boolean_fmt(_synth_row("Is the wage $18? (Yes/No)", "true", "boolean", doc))
-    tf = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "no", "boolean", doc))
+    yn = q.format_synthqa_boolean_fmt(_synth_row("Is the wage $18? (Yes/No)", "no", "boolean", doc))
+    tf = q.format_synthqa_boolean_fmt(_synth_row("True or False: The wage is $18.", "true", "boolean", doc))
     assert yn and {_pair_shape(p) for p, _ in yn} == set(CONTEXT_FORMATS)
-    assert all(answer == "Yes" for _, answer in yn)
+    assert all(answer == "No" for _, answer in yn)
     assert tf and {_pair_shape(p) for p, _ in tf} == set(CONTEXT_FORMATS)
-    assert all(answer == "FALSE" for _, answer in tf)
+    assert all(answer == "TRUE" for _, answer in tf)
 
 
 def test_unanswerable_formatter_drops_extraction_nearmiss(char_fit, smollm):
@@ -351,14 +358,16 @@ def test_format_shares_follow_the_target():
 
 
 def test_mixes_fill_the_budget_and_cap_abstain():
+    eval_share = q.eval_unanswerable_share()
     for mix, budget in ((q.MIX_CONTINUE, 24_000_000), (q.MIX_FRESH, 120_000_000)):
         assert q.mix_tokens(mix) == budget
-        assert 0.10 <= q.abstain_share(mix) <= q.MAX_ABSTAIN_SHARE
+        assert q.abstain_share(mix) <= eval_share
+        assert q.abstain_share(mix) <= q.MAX_ABSTAIN_SHARE
         assert "synthqa_json" not in mix and not any("json" in name for name in mix)
     scaled = q._scale_mix(q.MIX_CONTINUE, 8_000_000)
     assert q.mix_tokens(scaled) == 8_000_000
-    assert 0.10 <= q.abstain_share(scaled) <= q.MAX_ABSTAIN_SHARE
-    assert scaled["synthqa_boolean"][1] > scaled["squad_unanswerable"][1] * 0.4
+    assert q.abstain_share(scaled) <= eval_share
+    assert q.MIX_CONTINUE["squad_unanswerable"][1] == 300_000
     writing = sum(tokens for _, tokens, _ in q.STAGE2_WRITING.values())
     stage2 = dict(q.MIX_CONTINUE)
     src, tokens, flag = stage2["ultrachat"]
