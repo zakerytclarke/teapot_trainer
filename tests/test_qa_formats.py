@@ -287,15 +287,13 @@ def test_boolean_gold_matches_question_framing(char_fit, smollm):
     assert all(answer == "FALSE" for _, answer in tf)
 
 
-def test_chunk_removed_near_miss_drops_the_answer(char_fit, smollm):
+def test_unanswerable_formatter_drops_extraction_nearmiss(char_fit, smollm):
     filler = " ".join(["The cafe roasts its own beans every morning."] * 18)
     long_doc = f"{filler}\n\nThe hourly wage is $18.\n\n{filler}\n\n{filler}"
     assert len(document_chunks(long_doc)) >= 3 and not q.synthqa_is_dev(long_doc)
-    row = _synth_row("Extract the hourly wage.", "$18", "extraction", long_doc)
-    pairs = q.format_synthqa_unanswerable_fmt(row)
+    assert q.format_synthqa_unanswerable_fmt(_synth_row("Extract the hourly wage.", "$18", "extraction", long_doc)) is None
+    pairs = q.format_synthqa_unanswerable_fmt(_synth_row("Tips?", "", "unanswerable", _train_side_doc()))
     assert pairs and pairs[0][1] == ABSTAIN_TEXT
-    assert "$18" not in pairs[0][0]
-    assert q.format_synthqa_unanswerable_fmt(_synth_row("Extract the cafe name.", "Main Street", "extraction", "Main Street.")) is None
 
 
 def test_squad_unanswerable_stays_gold_only(char_fit, smollm, monkeypatch):
@@ -307,6 +305,8 @@ def test_squad_unanswerable_stays_gold_only(char_fit, smollm, monkeypatch):
     short = {"title": "Tea", "context": "Tea came from China.", "question": "Where did tea come from?", "answers": {"text": ["China"]}}
     (prompt, answer), = q.format_squad_short_fmt(short)
     assert answer == "China" and "Where did tea come from?".lower()[:8] in prompt.lower()
+    (prompt, answer), = q.format_squad_answerable_fmt(short)
+    assert answer == "China" and "80C" not in prompt
 
 
 def test_hotpot_keeps_every_supporting_paragraph(char_fit, smollm):
@@ -334,7 +334,9 @@ def test_teapot_holdout_is_grouped_by_query():
 
 
 def test_in_run_evals_leave_synthqa_test_out():
-    assert "synthqa_test" not in [name for name, *_ in q.eval_families()]
+    names = [name for name, *_ in q.eval_families()]
+    assert "synthqa_test" not in names
+    assert "hotpot_bool" in names
     assert [name for name, *_ in q.eval_families(include_test=True)][0] == "synthqa_test"
 
 
@@ -400,6 +402,9 @@ def test_score_items_reports_refusal_echo_json_and_booleans():
     preds = ["Yes.", "True", "The hourly wage is $18 per hour.", "What is the cafe's name?", '{"tips": 5}']
     out = q.score_items(items, preds)
     assert out["boolean_acc"] == 0.5
+    assert out["boolean_yes_gold"] == 0.5
+    assert out["boolean_yes_pred"] == 1.0
+    assert out["boolean_yes_gap"] == 0.5
     assert out["false_refusal"] == 0.0
     assert out["unanswerable_abstain"] == 0.0
     assert out["extraction_len_ratio"] == 7.0
@@ -437,13 +442,15 @@ def test_selection_gates_on_dev_refusals_and_reasoning_floors():
 
 
 def test_continue_arm_selects_on_clean_families_and_guards_dev():
-    def flat(squad, hotpot, squad_refusal=0.05, dev_f1=0.95, dev_refusal=0.0):
+    def flat(squad, hotpot, squad_refusal=0.05, dev_f1=0.95, dev_refusal=0.0, bool_acc=0.55, yes_gap=0.05):
         out = {}
         for fmt in CONTEXT_FORMATS:
             out[f"squad/{fmt}/answerable_f1"] = squad
             out[f"squad/{fmt}/false_refusal"] = squad_refusal
             out[f"squad/{fmt}/unanswerable_abstain"] = 0.70
             out[f"hotpot/{fmt}/answerable_f1"] = hotpot
+            out[f"hotpot_bool/{fmt}/boolean_acc"] = bool_acc
+            out[f"hotpot_bool/{fmt}/boolean_yes_gap"] = yes_gap
             out[f"synthqa_dev/{fmt}/answerable_f1"] = dev_f1
             out[f"synthqa_dev/{fmt}/false_refusal"] = dev_refusal
         return out
@@ -453,6 +460,8 @@ def test_continue_arm_selects_on_clean_families_and_guards_dev():
     assert q.selection(flat(0.70, 0.50, squad_refusal=0.20), base, stage=1, arm="continue")[0] is None
     assert "synthqa_dev answerable_f1" in q.selection(flat(0.70, 0.50, dev_f1=0.90), base, stage=1, arm="continue")[1]
     assert "synthqa_dev false_refusal" in q.selection(flat(0.70, 0.50, dev_refusal=0.05), base, stage=1, arm="continue")[1]
+    assert "hotpot_bool boolean_acc" in q.selection(flat(0.70, 0.50, bool_acc=0.40), base, stage=1, arm="continue")[1]
+    assert "hotpot_bool boolean_yes_gap" in q.selection(flat(0.70, 0.50, yes_gap=0.20), base, stage=1, arm="continue")[1]
 
 
 def test_stage2_puts_every_writing_instruction_in_the_user_turn(monkeypatch):

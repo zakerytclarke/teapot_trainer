@@ -26,6 +26,8 @@ r=1, embedder frozen, every example fits in 2048. Never push HF main.
     python train_qa_formats.py mix              print and check the mix
     python train_qa_formats.py baseline         score the init (all families, SynthQA test included)
     python train_qa_formats.py                  train; in-run evals leave SynthQA test out
+    python train_qa_formats.py eval <ckpt>      validation families only (no SynthQA test)
+    python train_qa_formats.py soup <a> <b> <out>  average two checkpoints
     python train_qa_formats.py score <ckpt>     score a chosen checkpoint once, SynthQA test included
 """
 
@@ -61,7 +63,6 @@ from teapottrainer.metrics import best_span_scores, is_abstention, token_f1
 from teapottrainer.qa_formats import (
     CONTEXT_FORMATS,
     DEFAULT_FORMAT_SHARES,
-    answer_chunk_index,
     asks_short_answer,
     balance_copies,
     boolean_label,
@@ -263,32 +264,16 @@ def format_synthqa_boolean_fmt(row: dict):
 
 
 def format_synthqa_unanswerable_fmt(row: dict):
-    """Refusal golds, plus a chunk-removed near-miss for short extraction rows.
+    """True unanswerable rows only.
 
-    The near-miss drops the one chunk that holds the gold span. It is kept only
-    when the span is then absent from every remaining chunk.
+    Chunk-removed extraction near-misses used the same abstain sentence as
+    SQuAD eval. On C 1M→8M those rows' abstain rate rose 0.05→0.21 while
+    SynthQA answerable, Hotpot, and teapot-chat did not, so they are dropped.
     """
     context = _as_text(row.get("context"))
-    if synthqa_is_dev(context):
+    if synthqa_is_dev(context) or synthqa_row_kind(row) != "unanswerable":
         return None
-    kind = synthqa_row_kind(row)
-    question = _as_text(row.get("question"))
-    if kind == "unanswerable":
-        return _synthqa_pairs(row, ABSTAIN_TEXT, 1, salt="sq-unans")
-    if kind != "extraction":
-        return None
-    answer = _as_text(row.get("answer"))
-    chunks = document_chunks(context)
-    index = answer_chunk_index(chunks, answer)
-    if index is None or len(chunks) < 3:
-        return None
-    kept = chunks[:index] + chunks[index + 1 :]
-    if any(answer.lower() in chunk.lower() for chunk in kept):
-        return None
-    fmt = pick_format("sq-near|" + question, FORMAT_SHARES)
-    key = f"sq-near|{question}|{fmt}"
-    pair = fit_qa(AGENT_SYSTEM, kept, noisy_question(question, key, QUESTION_NOISE_RATE), ABSTAIN_TEXT, fmt, key)
-    return [pair] if pair else None
+    return _synthqa_pairs(row, ABSTAIN_TEXT, 1, salt="sq-unans")
 
 
 # ---------------------------------------------------------------------------
@@ -310,18 +295,20 @@ def _squad_spans(row: dict) -> list[str]:
 
 
 def format_squad_span_fmt(row: dict):
-    """SQuAD v2 span or abstain under RAG_SYSTEM; answerable rows get 0-2 same-title passages as extra chunks."""
+    """SQuAD v2 span or abstain under RAG_SYSTEM, gold-only like eval.
+
+    Same-title extras on answerable rows made gold-only eval look more like
+    the unanswerable train rows than the answerable ones.
+    """
     context = str(row.get("context") or "").strip()
     question = str(row.get("question") or "").strip()
     if not context or not question:
         return None
     spans = _squad_spans(row)
     answer = spans[0] if spans else ABSTAIN_TEXT
-    # A same-title passage can answer a v2 unanswerable question, so those stay gold-only.
-    distract = _squad_same_title(row, question, 2) if spans else []
     fmt = pick_format("squad|" + question, FORMAT_SHARES)
     key = f"squad|{question}|{fmt}"
-    pair = fit_qa(RAG_SYSTEM, [context], noisy_question(question, key, QUESTION_NOISE_RATE), answer, fmt, key, distract)
+    pair = fit_qa(RAG_SYSTEM, [context], noisy_question(question, key, QUESTION_NOISE_RATE), answer, fmt, key)
     return [pair] if pair else None
 
 
@@ -463,10 +450,10 @@ ULTRACHAT = clean.ULTRACHAT_FIT
 # Abstain families (third field True) are held under MAX_ABSTAIN_SHARE of QnA tokens.
 MIX_CONTINUE: dict[str, tuple[object, int, bool]] = {
     "synthqa_answerable": (SYNTHQA_ANS_FMT, 5_800_000, False),
-    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_200_000, False),
+    "synthqa_boolean": (SYNTHQA_BOOL_FMT, 1_300_000, False),
     "synthqa_unanswerable": (SYNTHQA_UNANS_FMT, 600_000, True),
     "squad_answerable": (SQUAD_ANS_FMT, 3_800_000, False),
-    "squad_short": (SQUAD_SHORT_FMT, 600_000, False),
+    "squad_short": (SQUAD_SHORT_FMT, 500_000, False),
     "squad_unanswerable": (SQUAD_UNANS_FMT, 600_000, True),
     "hotpot": (HOTPOT_FMT, 3_500_000, False),
     "hotpot_hardneg": (HOTPOT_HARDNEG_FMT, 600_000, True),
@@ -661,7 +648,7 @@ def score_items(items: list[dict], preds: list[str]) -> dict[str, float]:
     """F1, false refusal, abstain, boolean accuracy, length ratio, echo and JSON rates."""
     ans_f1, ans_abstain, unans_abstain, answered = [], [], [], []
     by_kind: dict[str, list[float]] = defaultdict(list)
-    bool_acc, ext_pred_words, ext_gold_words = [], [], []
+    bool_acc, yes_gold, yes_pred, ext_pred_words, ext_gold_words = [], [], [], [], []
     echo, json_out = [], []
     for item, pred in zip(items, preds):
         abstained = is_abstention(pred)
@@ -680,7 +667,11 @@ def score_items(items: list[dict], preds: list[str]) -> dict[str, float]:
             gold = boolean_label(item["golds"][0]) or ""
             got = boolean_label(pred, allow_explanation=True) or ""
             same = {"true": "yes", "false": "no"}
-            bool_acc.append(1.0 if same.get(got, got) == same.get(gold, gold) and got else 0.0)
+            gold_n, got_n = same.get(gold, gold), same.get(got, got)
+            bool_acc.append(1.0 if gold_n == got_n and got_n else 0.0)
+            yes_gold.append(1.0 if gold_n == "yes" else 0.0)
+            if got_n in {"yes", "no"}:
+                yes_pred.append(1.0 if got_n == "yes" else 0.0)
         if item["kind"] == "extraction":
             ext_pred_words.append(len(pred.split()))
             ext_gold_words.append(max(len(item["golds"][0].split()), 1))
@@ -699,6 +690,12 @@ def score_items(items: list[dict], preds: list[str]) -> dict[str, float]:
         out[f"f1_{kind}"] = mean(scores)
     if bool_acc:
         out["boolean_acc"] = mean(bool_acc)
+    if yes_gold:
+        out["boolean_yes_gold"] = mean(yes_gold)
+    if yes_pred:
+        out["boolean_yes_pred"] = mean(yes_pred)
+        if yes_gold:
+            out["boolean_yes_gap"] = abs(out["boolean_yes_pred"] - out["boolean_yes_gold"])
     if ext_pred_words:
         out["extraction_len_ratio"] = mean(ext_pred_words) / mean(ext_gold_words)
     if echo:
@@ -723,10 +720,23 @@ def eval_families(include_test: bool = False) -> list[tuple[str, callable, calla
         keyed_rng("hotpot-eval").shuffle(rows)
         return rows[:100]
 
+    def hotpot_bool_rows():
+        """Held-out Hotpot Yes/No; SynthQA dev booleans are memorized."""
+        yes, no = [], []
+        for row in clean.open_dataset(HOTPOT_VAL, streaming=False):
+            gold = _hotpot_gold(row)
+            (yes if gold == "Yes" else no if gold == "No" else []).append(row)
+        rng = keyed_rng("hotpot-bool-eval")
+        rng.shuffle(yes)
+        rng.shuffle(no)
+        n = 40
+        return yes[:n] + no[:n]
+
     families = [
         ("synthqa_dev", lambda: synthqa_eval_rows("dev"), synthqa_eval_item, 160),
         ("squad", squad_rows, squad_eval_item, 64),
         ("hotpot", hotpot_rows, hotpot_eval_item, 48),
+        ("hotpot_bool", hotpot_bool_rows, hotpot_eval_item, 8),
         ("teapot_chat", teapot_eval_rows, teapot_eval_item, 160),
     ]
     if include_test:
@@ -760,6 +770,8 @@ STAGE1_FLOORS = {
         ("squad", "unanswerable_abstain", 0.03, 1),
         ("synthqa_dev", "answerable_f1", 0.03, 1),
         ("synthqa_dev", "false_refusal", 0.03, -1),
+        ("hotpot_bool", "boolean_acc", 0.02, 1),
+        ("hotpot_bool", "boolean_yes_gap", 0.08, -1),
     ),
     "fresh": (
         ("hotpot", "answerable_f1", 0.02, 1),
@@ -823,7 +835,8 @@ def qa_metrics(model, tokenizer, device, cap: int = 400, include_test: bool = Fa
             for name, value in score_items(items, preds).items():
                 flat[f"{family}/{fmt}/{name}"] = value
             dump_wrong(family, fmt, items, preds)
-        for metric in ("answerable_f1", "false_refusal", "unanswerable_abstain", "boolean_acc", "echo_rate", "json_rate"):
+        for metric in ("answerable_f1", "false_refusal", "unanswerable_abstain", "boolean_acc",
+                       "boolean_yes_pred", "boolean_yes_gold", "boolean_yes_gap", "echo_rate", "json_rate"):
             mean = format_mean(flat, family, metric)
             if mean is not None:
                 flat[f"{family}/mean/{metric}"] = mean
@@ -851,6 +864,83 @@ def load_baseline() -> dict[str, float] | None:
     if BASELINE_JSON.exists():
         return json.loads(BASELINE_JSON.read_text()).get("metrics")
     return None
+
+
+def _score_named_family(model, tokenizer, device, family_name: str, cap: int = 400) -> dict[str, float]:
+    flat: dict[str, float] = {}
+    for family, load_rows, make_item, max_new in eval_families():
+        if family != family_name:
+            continue
+        rows = load_rows()
+        for fmt in CONTEXT_FORMATS:
+            items = [it for it in (make_item(row, fmt) for row in rows[:cap]) if it]
+            preds: list[str] = []
+            for start in range(0, len(items), EVAL_BATCH):
+                batch = items[start : start + EVAL_BATCH]
+                preds.extend(_generate(model, tokenizer, [it["prompt"] for it in batch], max_new, SEQ_LEN, device))
+            for name, value in score_items(items, preds).items():
+                flat[f"{family}/{fmt}/{name}"] = value
+        for metric in ("answerable_f1", "false_refusal", "boolean_acc", "boolean_yes_pred",
+                       "boolean_yes_gold", "boolean_yes_gap"):
+            mean = format_mean(flat, family, metric)
+            if mean is not None:
+                flat[f"{family}/mean/{metric}"] = mean
+    return flat
+
+
+def ensure_boolean_baseline(device: str | None = None) -> dict[str, float] | None:
+    """Score Hotpot Yes/No on the init without touching SynthQA test."""
+    current = load_baseline()
+    if current is None:
+        return None
+    if any(key.startswith("hotpot_bool/") for key in current):
+        return current
+    import torch
+    from transformers import AutoTokenizer
+    from teapottrainer.chat_formats import push_chat_format
+
+    push_chat_format("smollm")
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(INIT_FROM, trust_remote_code=True)
+    clean.set_tokenizer(tokenizer)
+    model = TeapotForCausalLM.from_pretrained(INIT_FROM).to(device)
+    model.config.reasoning_effort = 1
+    model.eval()
+    extra = _score_named_family(model, tokenizer, device, "hotpot_bool")
+    current.update(extra)
+    payload = json.loads(BASELINE_JSON.read_text())
+    payload["metrics"] = current
+    BASELINE_JSON.write_text(json.dumps(payload, indent=2) + "\n")
+    acc = current.get("hotpot_bool/mean/boolean_acc")
+    pred = current.get("hotpot_bool/mean/boolean_yes_pred")
+    gold = current.get("hotpot_bool/mean/boolean_yes_gold")
+    print(f" merged hotpot_bool into baseline  acc={acc}  yes_pred={pred}  yes_gold={gold}")
+    del model
+    return current
+
+
+def average_checkpoints(paths: list[str], out: str) -> None:
+    """Cheap uniform average of floating weights. Tokenizer copied from the first path."""
+    import torch
+    from transformers import AutoTokenizer
+
+    if len(paths) < 2:
+        raise SystemExit("soup needs at least two checkpoints")
+    models = [TeapotForCausalLM.from_pretrained(path) for path in paths]
+    acc = {key: value.detach().float().clone() for key, value in models[0].state_dict().items() if value.is_floating_point()}
+    for model in models[1:]:
+        other = model.state_dict()
+        for key in acc:
+            acc[key] += other[key].detach().float()
+    merged = models[0].state_dict()
+    scale = 1.0 / len(models)
+    for key, value in acc.items():
+        merged[key] = (value * scale).to(merged[key].dtype)
+    models[0].load_state_dict(merged)
+    Path(out).mkdir(parents=True, exist_ok=True)
+    models[0].save_pretrained(out)
+    AutoTokenizer.from_pretrained(paths[0], trust_remote_code=True).save_pretrained(out)
+    print(f" wrote soup of {len(paths)} checkpoints to {out}")
 
 
 class QaFormatsTrainer(clean.CleanSftTrainer):
@@ -1001,6 +1091,14 @@ def main():
         path = sys.argv[2]
         score_checkpoint(path, RUN_LOG_DIR / f"score_{Path(path).name}_stage{STAGE}.json", include_test=True)
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "eval":
+        path = sys.argv[2]
+        score_checkpoint(path, RUN_LOG_DIR / f"eval_{Path(path).name}_stage{STAGE}.json", include_test=False)
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "soup":
+        *ckpts, out = sys.argv[2:]
+        average_checkpoints(ckpts, out)
+        return
     from transformers import AutoTokenizer
     from teapottrainer.chat_formats import push_chat_format
 
@@ -1012,6 +1110,7 @@ def main():
         clean.cache_eval_holdouts()
     if load_baseline() is None:
         raise SystemExit(f"run `python train_qa_formats.py baseline` first ({BASELINE_JSON} missing)")
+    ensure_boolean_baseline()
     print(f" init {INIT_FROM}  lr {PEAK_LR}  budget {TOKEN_BUDGET:,}  eval every {EVAL_EVERY_TOKENS:,}")
     clean.reset_mixture_length_stats()
     trainer = QaFormatsTrainer(config=build_config())
