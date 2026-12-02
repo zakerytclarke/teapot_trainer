@@ -133,8 +133,8 @@ def test_train_script_uses_the_same_constructor():
     assert config.model.hidden_size % config.model.heads == 0
     assert config.model.hidden_size // config.model.heads == 128
     assert config.model.custom_model_cls.__name__ == "TeapotForCausalLM"
-    assert config.batch_size == 20
-    assert config.grad_accum == 7
+    assert config.batch_size == 16
+    assert config.grad_accum == 8
     built = config.model.custom_config_cls(
         vocab_size=49152,
         hidden_size=config.model.hidden_size,
