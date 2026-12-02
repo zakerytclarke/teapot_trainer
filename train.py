@@ -1,15 +1,19 @@
-"""Train a ~710.7M LM teapot (+ MiniLM RAG) for ~28.7B tokens (4 weeks).
+"""Train a ~776.6M shipped teapot (LM + MiniLM) for ~28.7B tokens (4 weeks).
 
 Architecture is exact teapot: TeapotForCausalLM with built-in RAG and looped
 recurrence. Only width and depth scale vs 2191bc. RAG encoder is
 ``sentence-transformers/all-MiniLM-L6-v2`` (Zakery: MiniLM > teapotembedding);
 weights ship in the checkpoint safetensors with the LM.
 
-Shape: 25 layers, hidden 1536, 24 query / 6 KV heads (GQA, head dim 64),
-SwiGLU 4233, RoPE theta 500,000, pack window 2048, vocab 49,152 tied.
-Measured: LM 710,673,408 + MiniLM 22,713,216 = 733,386,624 shipped
-(tied I/O once). The earlier 777M cool-number was LM+teapotembedding; with
-MiniLM the shipped total is ~733.4M unless the LM is widened again.
+Research-locked shape (docs/777m-arch-research.md):
+25 layers, hidden 1536, 12 query / 3 KV heads (GQA 4:1, head dim **128**),
+SwiGLU **4608** (3.0×d, multiple of 256), aspect d/L ≈ 61.4, RoPE theta
+500,000, pack window 2048, vocab 49,152 tied I/O once.
+Measured: LM 753,873,408 + MiniLM 22,713,216 = **776,586,624** shipped.
+
+Attention: HuggingFace Llama SDPA (``_attn_implementation="sdpa"``). Do **not**
+install the ``flash_attn`` FA2 package; PyTorch SDPA Flash on the 5090 is the
+intended path.
 
 Pretrain: 28.7B tokens, r=1, compiled, peak lr 1.5e-3, same 40/15/15/10/10/10
 mix as 2191bc. Cosine after 2% warmup, floor 0.1x. Embedder frozen.
@@ -63,15 +67,18 @@ from teapottrainer import (
 
 # Exact measured counts from TeapotForCausalLM(build_rag_config(...)).
 EMBEDDER_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-LM_PARAMS = 710_673_408
+LM_PARAMS = 753_873_408
 EMBEDDER_PARAMS = 22_713_216
-SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 733,386,624
+SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 776,586,624
 
 
 def build_777m_rag_config(**kwargs):
-    """Same teapot LM recipe as build_rag_config, with MiniLM as the RAG encoder."""
+    """Same teapot LM recipe as build_rag_config, with MiniLM + SDPA locked."""
     kwargs.setdefault("embedder_name", EMBEDDER_NAME)
-    return build_rag_config(**kwargs)
+    cfg = build_rag_config(**kwargs)
+    # Prefer PyTorch SDPA Flash on the 5090; do not install flash_attn (FA2).
+    cfg._attn_implementation = "sdpa"
+    return cfg
 
 
 def set_reasoning_effort_777m_r1(model, phase: str) -> None:
@@ -148,9 +155,9 @@ def build_config() -> TrainingConfig:
             model_type="custom",
             hidden_size=1536,
             num_hidden_layers=25,
-            num_attention_heads=24,
-            num_key_value_heads=6,
-            intermediate_size=4233,
+            num_attention_heads=12,
+            num_key_value_heads=3,
+            intermediate_size=4608,
             max_position_embeddings=2048,
             custom_config_cls=build_777m_rag_config,
             custom_model_cls=TeapotForCausalLM,
@@ -188,12 +195,10 @@ def build_config() -> TrainingConfig:
         tokenizer="HuggingFaceTB/SmolLM2-135M",
         chat_format="smollm",
         init_from=None,
-        # Pack the 5090: micro 16 keeps the same 0.26M-token global batch as
-        # 8×16 while lifting activation footprint toward ~90% VRAM. torch.compile
-        # stays on for pretrain; gradient checkpointing stays (forced ≥50M; needed
-        # above micro ~20). Probe/SFT phase stays eager (variable-length chats).
-        batch_size=16,
-        grad_accum=8,
+        # Research lock: micro 22 × accum 6 × 2048 = 270,336 global tokens/step.
+        # Grad checkpointing stays (trainer ≥50M). Compile on for pretrain.
+        batch_size=22,
+        grad_accum=6,
         weight_decay=0.1,
         sft_lr=3e-4,
         sft_datasets=probe.datasets,
@@ -207,9 +212,10 @@ def build_config() -> TrainingConfig:
 
 def main():
     print(
-        f"777M-family teapot launch: LM {LM_PARAMS:,} + {EMBEDDER_NAME} "
+        f"777M teapot launch: LM {LM_PARAMS:,} + {EMBEDDER_NAME} "
         f"{EMBEDDER_PARAMS:,} = {SHIPPED_PARAMS:,} shipped "
-        f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 24q6kv / ff4233. r=1."
+        f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 12q3kv / hd128 / "
+        f"ff4608 · SDPA. r=1. pack 22×6×2048."
     )
     config = build_config()
     trainer = TeapotTrainer(config=config)

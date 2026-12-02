@@ -126,13 +126,15 @@ def test_train_script_uses_the_same_constructor():
     assert config.model.model_type == "custom"
     assert config.model.layers == 25
     assert config.model.hidden_size == 1536
-    assert config.model.heads == 24
-    assert config.model.kv_heads == 6
-    assert config.model.intermediate == 4233
+    assert config.model.heads == 12
+    assert config.model.kv_heads == 3
+    assert config.model.intermediate == 4608
     assert config.model.seq_len == 2048
     assert config.model.hidden_size % config.model.heads == 0
-    assert config.model.hidden_size // config.model.heads == 64
+    assert config.model.hidden_size // config.model.heads == 128
     assert config.model.custom_model_cls.__name__ == "TeapotForCausalLM"
+    assert config.batch_size == 22
+    assert config.grad_accum == 6
     built = config.model.custom_config_cls(
         vocab_size=49152,
         hidden_size=config.model.hidden_size,
@@ -151,6 +153,8 @@ def test_train_script_uses_the_same_constructor():
     assert built.tie_word_embeddings is True
     assert built.rms_norm_eps == 1e-5
     assert built.initializer_range == 0.02
+    assert built._attn_implementation == "sdpa"
+    assert getattr(built, "embedder_name", None) == "sentence-transformers/all-MiniLM-L6-v2"
     assert config.tokenizer == "HuggingFaceTB/SmolLM2-135M"
     assert config.chat_format == "smollm"
     assert TrainingConfig().chat_format == "plain"
@@ -1956,7 +1960,7 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
     assert config.phases[0].early_stop.window_tokens == 20_000_000_000
     assert config.phases[0].checkpoint.every_tokens == 2_870_000_000
     assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
-    assert SHIPPED_PARAMS == 733_386_624
+    assert SHIPPED_PARAMS == 776_586_624
     previous = os.getcwd()
     workspace = tempfile.mkdtemp()
     try:
