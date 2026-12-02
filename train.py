@@ -195,10 +195,11 @@ def build_config() -> TrainingConfig:
         tokenizer="HuggingFaceTB/SmolLM2-135M",
         chat_format="smollm",
         init_from=None,
-        # Research lock: micro 22 × accum 6 × 2048 = 270,336 global tokens/step.
-        # Grad checkpointing stays (trainer ≥50M). Compile on for pretrain.
-        batch_size=22,
-        grad_accum=6,
+        # Research lock preferred 22×6; attempt 1 OOMed after compile warmup on
+        # this 5090 (~30 GB / 32 GB). Fallback from 777m-arch-research.md §5.2:
+        # micro 20 × accum 7 × 2048 = 286,720 global tokens/step.
+        batch_size=20,
+        grad_accum=7,
         weight_decay=0.1,
         sft_lr=3e-4,
         sft_datasets=probe.datasets,
@@ -215,7 +216,7 @@ def main():
         f"777M teapot launch: LM {LM_PARAMS:,} + {EMBEDDER_NAME} "
         f"{EMBEDDER_PARAMS:,} = {SHIPPED_PARAMS:,} shipped "
         f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 12q3kv / hd128 / "
-        f"ff4608 · SDPA. r=1. pack 22×6×2048."
+        f"ff4608 · SDPA. r=1. pack 20×7×2048."
     )
     config = build_config()
     trainer = TeapotTrainer(config=config)

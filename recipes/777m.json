@@ -42,9 +42,10 @@
   "pretrain": {
     "tokens": 28700000000,
     "peak_lr": 0.0015,
-    "batch_size": 22,
-    "grad_accum": 6,
-    "global_tokens_per_step": 270336,
+    "batch_size": 20,
+    "grad_accum": 7,
+    "global_tokens_per_step": 286720,
+    "pack_note": "Research preferred 22×6; live 5090 OOMed after compile → 20×7 fallback (§5.2).",
     "compile": true,
     "gradient_checkpointing": true,
     "mix": {
