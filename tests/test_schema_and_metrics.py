@@ -1956,7 +1956,7 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
     assert config.phases[0].early_stop.window_tokens == 20_000_000_000
     assert config.phases[0].checkpoint.every_tokens == 2_870_000_000
     assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
-    assert SHIPPED_PARAMS == 777_036_288
+    assert SHIPPED_PARAMS == 733_386_624
     previous = os.getcwd()
     workspace = tempfile.mkdtemp()
     try:

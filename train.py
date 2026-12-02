@@ -1,13 +1,15 @@
-"""Train a ~777M-shipped teapot from scratch for ~28.7B tokens (4 weeks).
+"""Train a ~710.7M LM teapot (+ MiniLM RAG) for ~28.7B tokens (4 weeks).
 
-Architecture is exact teapot: TeapotForCausalLM with built-in RAG
-(teapotai/teapotembedding in the safetensors) and looped recurrence. Only
-width and depth scale vs 2191bc.
+Architecture is exact teapot: TeapotForCausalLM with built-in RAG and looped
+recurrence. Only width and depth scale vs 2191bc. RAG encoder is
+``sentence-transformers/all-MiniLM-L6-v2`` (Zakery: MiniLM > teapotembedding);
+weights ship in the checkpoint safetensors with the LM.
 
 Shape: 25 layers, hidden 1536, 24 query / 6 KV heads (GQA, head dim 64),
 SwiGLU 4233, RoPE theta 500,000, pack window 2048, vocab 49,152 tied.
-Measured: LM 710,673,408 + embedder 66,362,880 = 777,036,288 shipped
-(target exactly 777,000,000 LM+embedder; tied I/O once; δ = +36,288).
+Measured: LM 710,673,408 + MiniLM 22,713,216 = 733,386,624 shipped
+(tied I/O once). The earlier 777M cool-number was LM+teapotembedding; with
+MiniLM the shipped total is ~733.4M unless the LM is widened again.
 
 Pretrain: 28.7B tokens, r=1, compiled, peak lr 1.5e-3, same 40/15/15/10/10/10
 mix as 2191bc. Cosine after 2% warmup, floor 0.1x. Embedder frozen.
@@ -60,9 +62,16 @@ from teapottrainer import (
 )
 
 # Exact measured counts from TeapotForCausalLM(build_rag_config(...)).
+EMBEDDER_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 LM_PARAMS = 710_673_408
-EMBEDDER_PARAMS = 66_362_880
-SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 777,036,288 (δ +36,288 vs 777e6)
+EMBEDDER_PARAMS = 22_713_216
+SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 733,386,624
+
+
+def build_777m_rag_config(**kwargs):
+    """Same teapot LM recipe as build_rag_config, with MiniLM as the RAG encoder."""
+    kwargs.setdefault("embedder_name", EMBEDDER_NAME)
+    return build_rag_config(**kwargs)
 
 
 def set_reasoning_effort_777m_r1(model, phase: str) -> None:
@@ -71,7 +80,7 @@ def set_reasoning_effort_777m_r1(model, phase: str) -> None:
 
 
 def freeze_embedder_777m(model, phase: str) -> None:
-    """Keep teapotembedding frozen; weights still ship in every checkpoint."""
+    """Keep MiniLM frozen; weights still ship in every checkpoint safetensors."""
     embedder = getattr(model, "embedder", None)
     if embedder is None or getattr(model, "_777m_embedder_frozen", False):
         return
@@ -79,7 +88,8 @@ def freeze_embedder_777m(model, phase: str) -> None:
         param.requires_grad = False
     model._777m_embedder_frozen = True
     n_params = sum(param.numel() for param in embedder.parameters())
-    print(f" Frozen teapotembedding ({n_params:,} params). Retriever untrained this run.")
+    name = getattr(getattr(model, "config", None), "embedder_name", EMBEDDER_NAME)
+    print(f" Frozen {name} ({n_params:,} params). Retriever untrained this run.")
 
 
 def build_config() -> TrainingConfig:
@@ -142,7 +152,7 @@ def build_config() -> TrainingConfig:
             num_key_value_heads=6,
             intermediate_size=4233,
             max_position_embeddings=2048,
-            custom_config_cls=build_rag_config,
+            custom_config_cls=build_777m_rag_config,
             custom_model_cls=TeapotForCausalLM,
         ),
         phases=[
@@ -197,9 +207,9 @@ def build_config() -> TrainingConfig:
 
 def main():
     print(
-        f"777M teapot launch: LM {LM_PARAMS:,} + embedder {EMBEDDER_PARAMS:,} "
-        f"= {SHIPPED_PARAMS:,} shipped "
-        f"({SHIPPED_PARAMS / 1e6:.6f}M). Arch 25L / d1536 / 24q6kv / ff4233. r=1."
+        f"777M-family teapot launch: LM {LM_PARAMS:,} + {EMBEDDER_NAME} "
+        f"{EMBEDDER_PARAMS:,} = {SHIPPED_PARAMS:,} shipped "
+        f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 24q6kv / ff4233. r=1."
     )
     config = build_config()
     trainer = TeapotTrainer(config=config)

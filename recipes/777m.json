@@ -1,10 +1,10 @@
 {
   "name": "777m-4wk",
-  "target_label": "777M shipped (LM + teapotembedding)",
+  "target_label": "710.7M LM + all-MiniLM-L6-v2 (was 777M with teapotembedding)",
   "lm_params": 710673408,
-  "embedder_params": 66362880,
-  "shipped_params": 777036288,
-  "shipped_delta_vs_777e6": 36288,
+  "embedder_params": 22713216,
+  "shipped_params": 733386624,
+  "embedder_note": "Switched from teapotai/teapotembedding (66.4M) to sentence-transformers/all-MiniLM-L6-v2 (22.7M) per Zakery. Cool-number 777M no longer matches shipped total unless LM is widened.",
   "architecture": {
     "model": "TeapotForCausalLM",
     "layers": 25,
@@ -18,12 +18,15 @@
     "tied_embeddings": true,
     "reasoning_effort_pretrain": 1,
     "reasoning_effort_probe": 1,
-    "embedder": "teapotai/teapotembedding",
-    "embedder_frozen": true
+    "embedder": "sentence-transformers/all-MiniLM-L6-v2",
+    "embedder_frozen": true,
+    "embedder_in_safetensors": true
   },
   "pretrain": {
     "tokens": 28700000000,
     "peak_lr": 0.0015,
+    "batch_size": 16,
+    "grad_accum": 8,
     "mix": {
       "fineweb_edu": 0.4,
       "dclm_edu": 0.15,
