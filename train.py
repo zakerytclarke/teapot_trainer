@@ -178,8 +178,12 @@ def build_config() -> TrainingConfig:
         tokenizer="HuggingFaceTB/SmolLM2-135M",
         chat_format="smollm",
         init_from=None,
-        batch_size=8,
-        grad_accum=16,
+        # Pack the 5090: micro 16 keeps the same 0.26M-token global batch as
+        # 8×16 while lifting activation footprint toward ~90% VRAM. torch.compile
+        # stays on for pretrain; gradient checkpointing stays (forced ≥50M; needed
+        # above micro ~20). Probe/SFT phase stays eager (variable-length chats).
+        batch_size=16,
+        grad_accum=8,
         weight_decay=0.1,
         sft_lr=3e-4,
         sft_datasets=probe.datasets,
