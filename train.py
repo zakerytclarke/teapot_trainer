@@ -5,9 +5,9 @@ Architecture is exact teapot: TeapotForCausalLM with built-in RAG
 width and depth scale vs 2191bc.
 
 Shape: 25 layers, hidden 1536, 24 query / 6 KV heads (GQA, head dim 64),
-SwiGLU 4224, RoPE theta 500,000, pack window 2048, vocab 49,152 tied.
-Measured: LM 709,636,608 + embedder 66,362,880 = 775,999,488 shipped
-(~776M, cool-round "777M" target counting LM+embedder; tied I/O once).
+SwiGLU 4233, RoPE theta 500,000, pack window 2048, vocab 49,152 tied.
+Measured: LM 710,673,408 + embedder 66,362,880 = 777,036,288 shipped
+(target exactly 777,000,000 LM+embedder; tied I/O once; δ = +36,288).
 
 Pretrain: 28.7B tokens, r=1, compiled, peak lr 1.5e-3, same 40/15/15/10/10/10
 mix as 2191bc. Cosine after 2% warmup, floor 0.1x. Embedder frozen.
@@ -60,9 +60,9 @@ from teapottrainer import (
 )
 
 # Exact measured counts from TeapotForCausalLM(build_rag_config(...)).
-LM_PARAMS = 709_636_608
+LM_PARAMS = 710_673_408
 EMBEDDER_PARAMS = 66_362_880
-SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 775,999,488
+SHIPPED_PARAMS = LM_PARAMS + EMBEDDER_PARAMS  # 777,036,288 (δ +36,288 vs 777e6)
 
 
 def set_reasoning_effort_777m_r1(model, phase: str) -> None:
@@ -140,7 +140,7 @@ def build_config() -> TrainingConfig:
             num_hidden_layers=25,
             num_attention_heads=24,
             num_key_value_heads=6,
-            intermediate_size=4224,
+            intermediate_size=4233,
             max_position_embeddings=2048,
             custom_config_cls=build_rag_config,
             custom_model_cls=TeapotForCausalLM,
@@ -195,7 +195,7 @@ def main():
     print(
         f"777M teapot launch: LM {LM_PARAMS:,} + embedder {EMBEDDER_PARAMS:,} "
         f"= {SHIPPED_PARAMS:,} shipped "
-        f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 24q6kv / ff4224. r=1."
+        f"({SHIPPED_PARAMS / 1e6:.6f}M). Arch 25L / d1536 / 24q6kv / ff4233. r=1."
     )
     config = build_config()
     trainer = TeapotTrainer(config=config)

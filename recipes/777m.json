@@ -1,9 +1,10 @@
 {
   "name": "777m-4wk",
   "target_label": "777M shipped (LM + teapotembedding)",
-  "lm_params": 709636608,
+  "lm_params": 710673408,
   "embedder_params": 66362880,
-  "shipped_params": 775999488,
+  "shipped_params": 777036288,
+  "shipped_delta_vs_777e6": 36288,
   "architecture": {
     "model": "TeapotForCausalLM",
     "layers": 25,
@@ -11,7 +12,7 @@
     "heads": 24,
     "kv_heads": 6,
     "head_dim": 64,
-    "intermediate_size": 4224,
+    "intermediate_size": 4233,
     "seq_len": 2048,
     "vocab": 49152,
     "tied_embeddings": true,
