@@ -110,8 +110,11 @@ def test_train_script_uses_the_same_constructor():
     config = build_config()
     dumped = set(config.model_dump().keys())
     assert dumped == LOCKED_TRAINING_FIELDS
-    assert config.model_dump()["before_batch"] == ["set_reasoning_effort"]
-    assert config.before_batch[0].__name__ == "set_reasoning_effort"
+    assert config.model_dump()["before_batch"] == [
+        "set_reasoning_effort_777m_r1",
+        "freeze_embedder_777m",
+    ]
+    assert config.before_batch[0].__name__ == "set_reasoning_effort_777m_r1"
 
     class Probe:
         def __init__(self):
@@ -121,14 +124,17 @@ def test_train_script_uses_the_same_constructor():
     config.before_batch[0](probe, "pretrain")
     assert probe.config.reasoning_effort == 1
     assert config.model.model_type == "custom"
-    assert config.model.layers == 16
-    assert config.model.hidden_size == 768
+    assert config.model.layers == 25
+    assert config.model.hidden_size == 1536
     assert config.model.heads == 12
-    assert config.model.kv_heads == 4
-    assert config.model.intermediate == 2048
+    assert config.model.kv_heads == 3
+    assert config.model.intermediate == 4608
     assert config.model.seq_len == 2048
     assert config.model.hidden_size % config.model.heads == 0
+    assert config.model.hidden_size // config.model.heads == 128
     assert config.model.custom_model_cls.__name__ == "TeapotForCausalLM"
+    assert config.batch_size == 16
+    assert config.grad_accum == 8
     built = config.model.custom_config_cls(
         vocab_size=49152,
         hidden_size=config.model.hidden_size,
@@ -147,21 +153,26 @@ def test_train_script_uses_the_same_constructor():
     assert built.tie_word_embeddings is True
     assert built.rms_norm_eps == 1e-5
     assert built.initializer_range == 0.02
+    assert built._attn_implementation == "sdpa"
+    assert getattr(built, "embedder_name", None) == "sentence-transformers/all-MiniLM-L6-v2"
     assert config.tokenizer == "HuggingFaceTB/SmolLM2-135M"
     assert config.chat_format == "smollm"
     assert TrainingConfig().chat_format == "plain"
     assert config.init_from is None
     assert TrainingConfig().init_from is None
-    assert config.lr == 3e-3
-    assert config.sft_lr == 6e-4
+    assert config.lr == 1.5e-3
+    assert config.sft_lr == 3e-4
     assert config.sft_at_checkpoints is True
     assert config.plateau_window_tokens == 20_000_000_000
     assert config.plateau_min_loss_drop == 0.02
     assert config.eval_every_percent == 100.0
-    assert config.eval_every_tokens == 3_000_000_000
+    assert config.eval_every_tokens == 2_870_000_000
     assert TrainingConfig().eval_every_tokens == 0
-    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 66_000_000_000
-    assert sum(spec.target_tokens for spec in config.bridge_datasets) == 4_000_000_000
+    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 28_700_000_000
+    assert config.bridge_datasets == []
+    assert [phase.name for phase in config.phases] == ["pretrain"]
+    assert config.phases[0].on_checkpoint[0].__name__ == "fork_sft"
+    assert config.phases[0].on_complete[0].__name__ == "fork_sft"
     pretrain_names = [(spec.source.name, spec.source.subset) for spec in config.pretrain_datasets]
     assert ("HuggingFaceTB/dclm-edu", None) in pretrain_names
     assert ("HuggingFaceFW/fineweb-edu", None) in pretrain_names
@@ -169,44 +180,66 @@ def test_train_script_uses_the_same_constructor():
     assert ("HuggingFaceTB/finemath", "finemath-4plus") in pretrain_names
     assert ("HuggingFaceTB/finemath", "infiwebmath-4plus") in pretrain_names
     assert ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2") in pretrain_names
+    assert ("togethercomputer/RedPajama-Data-1T", "stackexchange") in pretrain_names
+    assert ("allenai/peS2o", "v2") in pretrain_names
+    assert ("NousResearch/hermes-function-calling-v1", "func_calling") in pretrain_names
+    assert ("HuggingFaceTB/smoltalk", "apigen-80k") in pretrain_names
+    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 28_700_000_000
+    math_tokens = sum(
+        spec.target_tokens
+        for spec in config.pretrain_datasets
+        if spec.source.name == "HuggingFaceTB/finemath"
+    )
+    assert math_tokens == 7_175_000_000
     names = []
     for spec in config.sft_datasets:
         names.append((spec.source.name, spec.source.subset))
     assert ("HuggingFaceTB/smoltalk", "all") not in names
-    assert ("HuggingFaceTB/smoltalk", "everyday-conversations") not in names
     assert ("HuggingFaceFW/fineweb-edu", None) in names
     assert ("HuggingFaceH4/ultrachat_200k", None) in names
-    assert ("nvidia/When2Call", "train_sft") in names
     assert ("teapotai/synthqa", None) in names
     assert ("teapotai/teapot-chat", None) in names
     assert ("NousResearch/hermes-function-calling-v1", "func_calling") in names
-    assert ("tatsu-lab/alpaca", None) in names
-    answerable = next(spec.target_tokens for spec in config.sft_datasets if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_answerable")
-    unanswerable = next(spec.target_tokens for spec in config.sft_datasets if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_unanswerable")
-    contrastive = next(spec.target_tokens for spec in config.sft_datasets if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_contrastive")
-    assert answerable == 5_000_000
-    assert unanswerable == 2_500_000
-    assert contrastive == 3_000_000
-    synth_answerable = next(spec for spec in config.sft_datasets if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_synthqa_answerable")
-    synth_unanswerable = next(spec for spec in config.sft_datasets if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_synthqa_unanswerable")
+    assert ("nvidia/When2Call", "train_sft") not in names
+    assert ("tatsu-lab/alpaca", None) not in names
+    assert ("HuggingFaceTB/smoltalk", "everyday-conversations") in names
+    assert ("HuggingFaceTB/smoltalk", "smol-rewrite") in names
+    answerable = next(
+        spec.target_tokens
+        for spec in config.sft_datasets
+        if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_answerable"
+    )
+    unanswerable = next(
+        spec.target_tokens
+        for spec in config.sft_datasets
+        if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_unanswerable"
+    )
+    assert answerable == 3_300_000
+    assert unanswerable == 400_000
+    synth_answerable = next(
+        spec
+        for spec in config.sft_datasets
+        if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_synthqa_answerable"
+    )
+    synth_unanswerable = next(
+        spec
+        for spec in config.sft_datasets
+        if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_synthqa_unanswerable"
+    )
     teapot = next(spec for spec in config.sft_datasets if spec.source.name == "teapotai/teapot-chat")
-    assert synth_answerable.target_tokens == 10_000_000
+    assert synth_answerable.target_tokens == 1_800_000
     assert synth_answerable.weight == 4.0
-    assert synth_unanswerable.target_tokens == 6_000_000
+    assert synth_unanswerable.target_tokens == 800_000
     assert synth_unanswerable.weight == 4.0
-    assert teapot.target_tokens == 14_000_000
+    assert teapot.target_tokens == 1_300_000
     assert teapot.weight == 4.0
     replay = next(spec.target_tokens for spec in config.sft_datasets if spec.source.name == "HuggingFaceFW/fineweb-edu")
-    assert replay == 24_000_000
-    assert sum(spec.target_tokens for spec in config.sft_datasets) == 126_500_000
-    alpaca = next(spec for spec in config.sft_datasets if spec.source.name == "tatsu-lab/alpaca")
-    assert alpaca.target_tokens == 5_000_000
-    assert alpaca.weight == 1.0
+    assert replay == 1_600_000
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
     eval_names = [(spec.source.name, spec.source.split) for spec in config.eval_datasets]
     assert ("teapotai/synthqa", "test") in eval_names
     assert ("teapotai/teapot-chat", "train") in eval_names
-    assert ("ucinlp/drop", "validation") in eval_names
-    assert ("stanfordnlp/coqa", "validation") in eval_names
+    assert ("HuggingFaceH4/ultrachat_200k", "test_sft") in eval_names
     assert GSM8K_TEST.split == "test"
     assert SMOLTALK_APIGEN_TEST.chat_template_fn is not None
 
@@ -1641,14 +1674,13 @@ def test_ultrachat_and_alpaca_are_supervised_presets():
 
     config = build_config()
     assert ULTRACHAT.name in {spec.source.name for spec in config.sft_datasets}
-    assert ALPACA.name in {spec.source.name for spec in config.sft_datasets}
+    # 777M mid-train probes drop Alpaca; preset itself stays supervised.
+    assert ALPACA.name not in {spec.source.name for spec in config.sft_datasets}
     assert ALPACA.name not in {
         spec.source.name for spec in config.pretrain_datasets + config.bridge_datasets
     }
     eval_rows = [(spec.source.name, spec.source.subset, spec.source.split) for spec in config.eval_datasets]
     assert ("HuggingFaceH4/ultrachat_200k", None, "test_sft") in eval_rows
-    assert ("HuggingFaceTB/smoltalk", "openhermes-100k", "train") in eval_rows
-    assert ("tatsu-lab/alpaca", None, "train") in eval_rows
     assert ULTRACHAT.split == "train_sft"
     assert ULTRACHAT_TEST.split == "test_sft"
     assert ULTRACHAT.chat_template_fn is messages_format
@@ -1917,24 +1949,35 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
     import os
     import tempfile
 
-    from train import build_config
+    from train import SHIPPED_PARAMS, build_config
     from teapottrainer.phases import phases_from_legacy, same_recipe
     from teapottrainer.trainer import TeapotTrainer
 
+    legacy_config = TrainingConfig(
+        pretrain_datasets=[DatasetSpec(source="toy", target_tokens=8)],
+        sft_datasets=[DatasetSpec(source="toy", target_tokens=2)],
+        sft_at_checkpoints=True,
+        compile=False,
+        eval_every_tokens=3,
+        tokenizer="hash-probe-legacy-match",
+    )
+    legacy_config = legacy_config.model_copy(update={"phases": phases_from_legacy(legacy_config)})
+    assert [phase.name for phase in legacy_config.phases] == ["pretrain", "sft"]
+    assert same_recipe(list(legacy_config.phases), phases_from_legacy(legacy_config), legacy_config)
+
     config = build_config()
-    assert [phase.name for phase in config.phases] == ["pretrain", "bridge", "sft"]
-    assert same_recipe(list(config.phases), phases_from_legacy(config), config)
-    assert config.phases[0].token_budget == 66_000_000_000
+    assert [phase.name for phase in config.phases] == ["pretrain"]
+    assert config.phases[0].token_budget == 28_700_000_000
     assert config.phases[0].early_stop.window_tokens == 20_000_000_000
-    assert config.phases[1].token_budget == 4_000_000_000
-    assert config.phases[2].token_budget == 126_500_000
-    assert config.phases[2].fork_required is True
+    assert config.phases[0].checkpoint.every_tokens == 2_870_000_000
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
+    assert SHIPPED_PARAMS == 776_586_624
     previous = os.getcwd()
     workspace = tempfile.mkdtemp()
     try:
         os.chdir(workspace)
-        explicit = TeapotTrainer(config)
-        legacy = TeapotTrainer(config.model_copy(update={"phases": []}))
+        explicit = TeapotTrainer(legacy_config)
+        legacy = TeapotTrainer(legacy_config.model_copy(update={"phases": []}))
         try:
             assert explicit.output_dir == legacy.output_dir
         finally:
