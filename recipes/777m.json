@@ -1,0 +1,38 @@
+{
+  "name": "777m-4wk",
+  "target_label": "777M shipped (LM + teapotembedding)",
+  "lm_params": 709636608,
+  "embedder_params": 66362880,
+  "shipped_params": 775999488,
+  "architecture": {
+    "model": "TeapotForCausalLM",
+    "layers": 25,
+    "hidden_size": 1536,
+    "heads": 24,
+    "kv_heads": 6,
+    "head_dim": 64,
+    "intermediate_size": 4224,
+    "seq_len": 2048,
+    "vocab": 49152,
+    "tied_embeddings": true,
+    "reasoning_effort_pretrain": 1,
+    "reasoning_effort_probe": 1,
+    "embedder": "teapotai/teapotembedding",
+    "embedder_frozen": true
+  },
+  "pretrain": {
+    "tokens": 28700000000,
+    "peak_lr": 0.0015,
+    "mix": {
+      "fineweb_edu": 0.4,
+      "dclm_edu": 0.15,
+      "finemath": 0.15,
+      "infiwebmath": 0.1,
+      "stack_edu": 0.1,
+      "cosmopedia": 0.1
+    },
+    "probe_every_tokens": 2870000000,
+    "probe_tokens": 32000000,
+    "probe_peak_lr": 0.0003
+  }
+}

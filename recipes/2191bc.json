@@ -1,0 +1,18 @@
+{
+  "name": "2191bc",
+  "note": "Frozen snapshot of the 135M / 66B recipe that launched teapot-SmolLM2-135M-2191bc. See recipes/train_2191bc.py. train.py on this branch is the ~777M shipped / 28.7B cosine job.",
+  "lm_params": 138437376,
+  "embedder_params": 66362880,
+  "shipped_params": 204800256,
+  "architecture": {
+    "layers": 16,
+    "hidden_size": 768,
+    "heads": 12,
+    "kv_heads": 4,
+    "intermediate_size": 2048,
+    "seq_len": 2048
+  },
+  "pretrain_tokens": 66000000000,
+  "probe_every_tokens": 3000000000,
+  "probe_tokens": 126500000
+}
