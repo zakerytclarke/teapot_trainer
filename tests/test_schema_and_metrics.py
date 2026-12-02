@@ -180,6 +180,17 @@ def test_train_script_uses_the_same_constructor():
     assert ("HuggingFaceTB/finemath", "finemath-4plus") in pretrain_names
     assert ("HuggingFaceTB/finemath", "infiwebmath-4plus") in pretrain_names
     assert ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2") in pretrain_names
+    assert ("togethercomputer/RedPajama-Data-1T", "stackexchange") in pretrain_names
+    assert ("allenai/peS2o", "v2") in pretrain_names
+    assert ("NousResearch/hermes-function-calling-v1", "func_calling") in pretrain_names
+    assert ("HuggingFaceTB/smoltalk", "apigen-80k") in pretrain_names
+    assert sum(spec.target_tokens for spec in config.pretrain_datasets) == 28_700_000_000
+    math_tokens = sum(
+        spec.target_tokens
+        for spec in config.pretrain_datasets
+        if spec.source.name == "HuggingFaceTB/finemath"
+    )
+    assert math_tokens == 7_175_000_000
     names = []
     for spec in config.sft_datasets:
         names.append((spec.source.name, spec.source.subset))

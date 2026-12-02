@@ -15,8 +15,11 @@ Attention: HuggingFace Llama SDPA (``_attn_implementation="sdpa"``). Do **not**
 install the ``flash_attn`` FA2 package; PyTorch SDPA Flash on the 5090 is the
 intended path.
 
-Pretrain: 28.7B tokens, r=1, compiled, peak lr 1.5e-3, same 40/15/15/10/10/10
-mix as 2191bc. Cosine after 2% warmup, floor 0.1x. Embedder frozen.
+Pretrain: 28.7B tokens, r=1, compiled, peak lr 1.5e-3. Locked mix keeps the
+2191bc math core (FineMath 15 + Infi 10 = 25%) and adds StackExchange / peS2o /
+tool-format by shaving FineWeb, DCLM, and Cosmopedia:
+FW36 / DCLM13 / FineMath15 / Infi10 / Stack10 / Cosmo8 / SE3 / peS2o3 / tools2.
+Cosine after 2% warmup, floor 0.1x. Embedder frozen.
 Probes every 2.87B (~10% of the horizon): 32M dual-stage-shaped SFT
 (chat + QnA + writing; tools thin), r=1 train/eval, peak lr 3e-4.
 No bridge. Dedicated S4 tools SFT is later, not this cosine job.
@@ -54,12 +57,16 @@ from teapottrainer import (
     fineweb_edu,
     finemath,
     fork_phase,
+    hermes_lm,
     hotpot,
     infiwebmath,
+    pes2o,
     smoltalk_apigen_aliased,
+    smoltalk_apigen_aliased_lm,
     smoltalk_constraints,
     squad_v2,
     stack_edu,
+    stackexchange,
     synthqa,
     teapot_chat,
     ultrachat,
@@ -167,12 +174,16 @@ def build_config() -> TrainingConfig:
                 name="pretrain",
                 token_budget=28_700_000_000,
                 datasets=[
-                    DatasetSpec(source=fineweb_edu.train, target_tokens=11_480_000_000, weight=1.0),
-                    DatasetSpec(source=dclm_edu.train, target_tokens=4_305_000_000, weight=1.0),
+                    DatasetSpec(source=fineweb_edu.train, target_tokens=10_332_000_000, weight=1.0),
+                    DatasetSpec(source=dclm_edu.train, target_tokens=3_731_000_000, weight=1.0),
                     DatasetSpec(source=finemath.train, target_tokens=4_305_000_000, weight=1.0),
                     DatasetSpec(source=infiwebmath.train, target_tokens=2_870_000_000, weight=1.0),
                     DatasetSpec(source=stack_edu.train, target_tokens=2_870_000_000, weight=1.0),
-                    DatasetSpec(source=cosmopedia.train, target_tokens=2_870_000_000, weight=1.0),
+                    DatasetSpec(source=cosmopedia.train, target_tokens=2_296_000_000, weight=1.0),
+                    DatasetSpec(source=stackexchange.train, target_tokens=861_000_000, weight=1.0),
+                    DatasetSpec(source=pes2o.train, target_tokens=861_000_000, weight=1.0),
+                    DatasetSpec(source=hermes_lm.train, target_tokens=287_000_000, weight=1.0),
+                    DatasetSpec(source=smoltalk_apigen_aliased_lm.train, target_tokens=287_000_000, weight=1.0),
                 ],
                 eval_datasets=probe.eval_datasets,
                 lr=1.5e-3,
@@ -216,7 +227,8 @@ def main():
         f"777M teapot launch: LM {LM_PARAMS:,} + {EMBEDDER_NAME} "
         f"{EMBEDDER_PARAMS:,} = {SHIPPED_PARAMS:,} shipped "
         f"({SHIPPED_PARAMS / 1e6:.3f}M). Arch 25L / d1536 / 12q3kv / hd128 / "
-        f"ff4608 · SDPA. r=1. pack 16×8×2048."
+        f"ff4608 · SDPA. r=1. pack 16×8×2048. "
+        f"Mix FW36/DCLM13/FM15/Infi10/Stack10/Cosmo8/SE3/peS2o3/tools2."
     )
     config = build_config()
     trainer = TeapotTrainer(config=config)

@@ -262,6 +262,91 @@ COSMOPEDIA_V2 = DatasetSourceConfig(
     text_column="text",
 )
 
+
+def _pairs_to_lm_text(pairs) -> str:
+    """Flatten a chat formatter's (prompt, answer) pairs into one LM string."""
+    if pairs is None:
+        return ""
+    if isinstance(pairs, tuple) and len(pairs) == 2 and isinstance(pairs[0], str):
+        pairs = [pairs]
+    chunks = []
+    for item in pairs or []:
+        if not item:
+            continue
+        prompt, answer = item
+        chunks.append(f"{prompt}{answer}")
+    return "\n\n".join(chunk for chunk in chunks if chunk)
+
+
+def _hermes_to_lm_text(row: dict) -> dict:
+    from .formatting import format_hermes
+
+    return {**row, "text": _pairs_to_lm_text(format_hermes(row))}
+
+
+def _apigen_aliased_to_lm_text(row: dict) -> dict:
+    from .formatting import format_apigen_aliased
+
+    return {**row, "text": _pairs_to_lm_text(format_apigen_aliased(row))}
+
+
+def _stackexchange_preferences_to_lm_text(row: dict) -> dict:
+    """Fallback SE Q&A discourse if the RedPajama jsonl host is down."""
+    question = str(row.get("question") or "").strip()
+    answers = row.get("answers") or []
+    parts = [question] if question else []
+    for answer in answers:
+        if isinstance(answer, dict):
+            text = str(answer.get("text") or "").strip()
+        else:
+            text = str(answer or "").strip()
+        if text:
+            parts.append(text)
+    return {**row, "text": "\n\n".join(parts)}
+
+
+# RedPajama-1T StackExchange slice (plain text). Loaded via json URL in open_dataset.
+STACKEXCHANGE = DatasetSourceConfig(
+    name="togethercomputer/RedPajama-Data-1T",
+    subset="stackexchange",
+    split="train",
+    is_sft=False,
+    text_column="text",
+)
+# peS2o v2 full-text scientific OA (json.gz shards; script loader unsupported on datasets≥4).
+PES2O = DatasetSourceConfig(
+    name="allenai/peS2o",
+    subset="v2",
+    split="train",
+    is_sft=False,
+    text_column="text",
+)
+# Tool-format familiarity as LM text (not SFT masking). 50/50 Hermes + aliased APIGen.
+HERMES_FUNCTION_CALLING_LM = DatasetSourceConfig(
+    name="NousResearch/hermes-function-calling-v1",
+    subset="func_calling",
+    split="train",
+    is_sft=False,
+    text_column="text",
+    preprocess_fn=_hermes_to_lm_text,
+)
+SMOLTALK_APIGEN_ALIASED_LM = DatasetSourceConfig(
+    name="HuggingFaceTB/smoltalk",
+    subset="apigen-80k",
+    split="train",
+    is_sft=False,
+    text_column="text",
+    preprocess_fn=_apigen_aliased_to_lm_text,
+)
+# Optional SE mirror with Q→A serialization (not the default recipe source).
+STACKEXCHANGE_PREFERENCES = DatasetSourceConfig(
+    name="HuggingFaceH4/stack-exchange-preferences",
+    split="train",
+    is_sft=False,
+    text_column="text",
+    preprocess_fn=_stackexchange_preferences_to_lm_text,
+)
+
 SMOLTALK = DatasetSourceConfig(
     name="HuggingFaceTB/smoltalk",
     subset="all",
@@ -581,6 +666,11 @@ _PRESET_METRICS = {
     "FINEMATH": "lm",
     "INFIWEBMATH": "lm",
     "COSMOPEDIA_V2": "lm",
+    "STACKEXCHANGE": "lm",
+    "PES2O": "lm",
+    "HERMES_FUNCTION_CALLING_LM": "lm",
+    "SMOLTALK_APIGEN_ALIASED_LM": "lm",
+    "STACKEXCHANGE_PREFERENCES": "lm",
     "SMOLTALK": "sft_loss",
     "SMOLTALK_MAGPIE": "sft_loss",
     "SMOLTALK_EVERYDAY": "sft_loss",
@@ -659,6 +749,11 @@ stack_edu = Dataset(train=STACK_EDU)
 finemath = Dataset(train=FINEMATH)
 infiwebmath = Dataset(train=INFIWEBMATH)
 cosmopedia = Dataset(train=COSMOPEDIA_V2)
+stackexchange = Dataset(train=STACKEXCHANGE)
+pes2o = Dataset(train=PES2O)
+hermes_lm = Dataset(train=HERMES_FUNCTION_CALLING_LM)
+smoltalk_apigen_aliased_lm = Dataset(train=SMOLTALK_APIGEN_ALIASED_LM)
+stackexchange_preferences = Dataset(train=STACKEXCHANGE_PREFERENCES)
 smoltalk = Dataset(train=SMOLTALK)
 smoltalk_magpie = Dataset(train=SMOLTALK_MAGPIE, test=SMOLTALK_MAGPIE_TEST)
 smoltalk_constraints = Dataset(train=SMOLTALK_CONSTRAINTS, test=SMOLTALK_CONSTRAINTS_TEST)
@@ -780,6 +875,21 @@ def open_dataset(src: DatasetSourceConfig, streaming: bool):
         return load_dataset(
             "json",
             data_files="https://huggingface.co/datasets/tatsu-lab/alpaca_eval/resolve/main/alpaca_eval.json",
+            split="train",
+            streaming=streaming,
+        )
+    # peS2o / RedPajama still ship dataset scripts; datasets≥4 refuses them. Load shards directly.
+    if src.name == "allenai/peS2o":
+        version = src.subset or "v2"
+        data_files = [
+            f"https://huggingface.co/datasets/allenai/peS2o/resolve/main/data/{version}/train-{index:05d}-of-00020.json.gz"
+            for index in range(20)
+        ]
+        return load_dataset("json", data_files=data_files, split="train", streaming=streaming)
+    if src.name == "togethercomputer/RedPajama-Data-1T" and src.subset == "stackexchange":
+        return load_dataset(
+            "json",
+            data_files="https://data.together.xyz/redpajama-data-1T/v1.0.0/stackexchange/stackexchange.jsonl",
             split="train",
             streaming=streaming,
         )
