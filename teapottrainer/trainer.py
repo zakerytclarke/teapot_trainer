@@ -933,7 +933,11 @@ class TeapotTrainer:
         ]
 
     def _parquet_skip_plan(self, sources, produced_target: list[int]) -> list[tuple[int, int]] | None:
-        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None."""
+        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None.
+
+        Multi-file parquet/json shards jump over HTTP; single-file JSON/jsonl
+        sources (StackExchange, Hermes, …) walk packed tokens on that one file.
+        """
         if not sources or not all(is_hf_parquet_source(src) for src in sources):
             return None
         tokens_per_byte = 0.20
@@ -942,20 +946,30 @@ class TeapotTrainer:
             dataset = open_dataset(src, streaming=True)
             dataset = dataset.shuffle(seed=self.config.seed, buffer_size=512)
             files = parquet_shard_files(dataset)
+            target = int(target)
             if len(files) <= 1:
-                print(f"  {source_key(src)}: no parquet shards to skip")
-                return None
+                if target > 6_000_000_000:
+                    print(
+                        f"  {source_key(src)}: single-shard walk {target:,} would be multi-hour; refusing"
+                    )
+                    return None
+                print(
+                    f"  {source_key(src)}: single shard (no HTTP jump); "
+                    f"walk ~{target:,} tok from the start"
+                )
+                plan.append((0, target))
+                continue
             sizes = parquet_shard_sizes(files)
-            skip = shards_to_skip(sizes, int(target), tokens_per_byte)
+            skip = shards_to_skip(sizes, target, tokens_per_byte)
             skipped_est = int(sum(sizes[:skip]) * tokens_per_byte)
-            remainder = max(0, int(target) - skipped_est)
+            remainder = max(0, target - skipped_est)
             skipped_bytes = sum(sizes[:skip])
             print(
-                f"  {source_key(src)}: skip {skip}/{len(files)} parquet shards "
+                f"  {source_key(src)}: skip {skip}/{len(files)} shards "
                 f"({skipped_bytes / 1e9:.2f}GB HTTP jump, ~{skipped_est:,} tok), "
                 f"then walk ~{remainder:,} tok on the next shard"
             )
-            if skip <= 0 and int(target) > 100_000_000:
+            if skip <= 0 and target > 100_000_000:
                 print(f"  {source_key(src)}: shard skip would walk the full prefix; refusing the old mixed skip")
                 return None
             if remainder > 6_000_000_000:
@@ -967,7 +981,8 @@ class TeapotTrainer:
             plan.append((skip, remainder))
         return plan
 
-    def _walk_source_to_tokens(self, iterator, target: int, label: str) -> int:
+    def _walk_source_to_tokens(self, index, sources, iterators, restarts, target: int, label: str) -> int:
+        """Encode packed tokens on one source, restarting the stream if it exhausts."""
         packed = 0
         progress = tqdm(
             total=target,
@@ -978,12 +993,14 @@ class TeapotTrainer:
         )
         try:
             while packed < target:
-                sample = next(iterator)
+                sample = self._next_sample(index, sources, iterators, restarts)
+                if sample is None:
+                    progress.close()
+                    raise SystemExit(
+                        f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens."
+                    )
                 packed += len(sample["input_ids"])
                 progress.update(len(sample["input_ids"]))
-        except StopIteration:
-            progress.close()
-            raise SystemExit(f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens.")
         finally:
             progress.close()
         return packed
@@ -1193,13 +1210,15 @@ class TeapotTrainer:
             if plan is not None:
                 print(
                     f"Seeking {phase_name} per source to the checkpoint produced counts "
-                    f"({sum(produced_target):,} tokens) by skipping parquet shards over HTTP."
+                    f"({sum(produced_target):,} tokens) by skipping shards over HTTP where possible."
                 )
                 iterators = self._open_iterators(sources, tokenizer, skip_shards=[item[0] for item in plan])
                 for index, src in enumerate(sources):
                     remainder = plan[index][1]
                     if remainder:
-                        self._walk_source_to_tokens(iterators[index], remainder, source_key(src))
+                        self._walk_source_to_tokens(
+                            index, sources, iterators, restarts, remainder, source_key(src)
+                        )
                     produced[index] = int(produced_target[index])
                 restarts[:] = list(resume["restarts"])
                 _set_python_random_state(resume["python_random"])

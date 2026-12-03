@@ -666,6 +666,25 @@ def test_shards_to_skip_leaves_a_last_shard_walk():
     assert shards_to_skip(sizes, 0) == 0
 
 
+def test_parquet_shard_files_reads_json_base_files():
+    from types import SimpleNamespace
+
+    from teapottrainer.datasets import parquet_shard_files
+
+    class _Inner:
+        kwargs = {
+            "base_files": [
+                "hf://datasets/allenai/peS2o@main/data/v2/train-00000-of-00020.json.gz",
+                "hf://datasets/allenai/peS2o@main/data/v2/train-00001-of-00020.json.gz",
+            ]
+        }
+
+    dataset = SimpleNamespace(_ex_iterable=_Inner())
+    files = parquet_shard_files(dataset)
+    assert len(files) == 2
+    assert files[0].endswith("train-00000-of-00020.json.gz")
+
+
 def test_fast_forward_rejects_a_cursor_that_does_not_match():
     import json
     import random

@@ -923,7 +923,7 @@ def _arrow_examples_iterable(dataset):
     while inner is not None and id(inner) not in seen:
         seen.add(id(inner))
         files = getattr(getattr(inner, "kwargs", None), "get", None)
-        if callable(files) and inner.kwargs.get("files"):
+        if callable(files) and (inner.kwargs.get("files") or inner.kwargs.get("base_files")):
             return inner
         if hasattr(inner, "generate_tables_fn") and isinstance(getattr(inner, "kwargs", None), dict):
             return inner
@@ -932,10 +932,12 @@ def _arrow_examples_iterable(dataset):
 
 
 def parquet_shard_files(dataset) -> list[str]:
+    """Shard URLs for streaming HF parquet *or* json/jsonl/json.gz loaders."""
     inner = _arrow_examples_iterable(dataset)
     if inner is None:
         return []
-    files = inner.kwargs.get("files") or []
+    kwargs = getattr(inner, "kwargs", None) or {}
+    files = kwargs.get("files") or kwargs.get("base_files") or []
     return [str(item) for item in files]
 
 
@@ -978,7 +980,10 @@ def parquet_shard_sizes(files: list[str]) -> list[int]:
         for item in api.list_repo_tree(repo, repo_type="dataset", recursive=True):
             path = getattr(item, "path", None)
             size = getattr(item, "size", None)
-            if path and path.endswith(".parquet") and size:
+            if not path or not size:
+                continue
+            lower = str(path).lower()
+            if lower.endswith((".parquet", ".json", ".jsonl", ".json.gz", ".jsonl.gz")):
                 listing[path] = int(size)
         for index in indexes:
             parts = _hf_url_parts(files[index])
