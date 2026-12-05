@@ -933,7 +933,11 @@ class TeapotTrainer:
         ]
 
     def _parquet_skip_plan(self, sources, produced_target: list[int]) -> list[tuple[int, int]] | None:
-        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None."""
+        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None.
+
+        Multi-file parquet/json shards jump over HTTP; single-file JSON/jsonl
+        sources (StackExchange, Hermes, …) walk packed tokens on that one file.
+        """
         if not sources or not all(is_hf_parquet_source(src) for src in sources):
             return None
         tokens_per_byte = 0.20
@@ -942,22 +946,31 @@ class TeapotTrainer:
             dataset = open_dataset(src, streaming=True)
             dataset = dataset.shuffle(seed=self.config.seed, buffer_size=512)
             files = parquet_shard_files(dataset)
+            target = int(target)
             if len(files) <= 1:
-                print(f"  {source_key(src)}: no parquet shards to skip")
-                return None
+                if target > 6_000_000_000:
+                    print(
+                        f"  {source_key(src)}: single-shard walk {target:,} would be multi-hour; refusing"
+                    )
+                    return None
+                print(
+                    f"  {source_key(src)}: single shard (no HTTP jump); "
+                    f"walk ~{target:,} tok from the start"
+                )
+                plan.append((0, target))
+                continue
             sizes = parquet_shard_sizes(files)
-            skip = shards_to_skip(sizes, int(target), tokens_per_byte)
+            skip = shards_to_skip(sizes, target, tokens_per_byte)
             skipped_est = int(sum(sizes[:skip]) * tokens_per_byte)
-            remainder = max(0, int(target) - skipped_est)
+            remainder = max(0, target - skipped_est)
             skipped_bytes = sum(sizes[:skip])
             print(
-                f"  {source_key(src)}: skip {skip}/{len(files)} parquet shards "
+                f"  {source_key(src)}: skip {skip}/{len(files)} shards "
                 f"({skipped_bytes / 1e9:.2f}GB HTTP jump, ~{skipped_est:,} tok), "
                 f"then walk ~{remainder:,} tok on the next shard"
             )
-            if skip <= 0 and int(target) > 100_000_000:
-                print(f"  {source_key(src)}: shard skip would walk the full prefix; refusing the old mixed skip")
-                return None
+            # skip=0 is fine when the first shard alone covers the cursor (common on
+            # FineWeb-scale files). Only refuse multi-hour encode walks.
             if remainder > 6_000_000_000:
                 print(
                     f"  {source_key(src)}: last-shard remainder {remainder:,} is still a multi-hour encode; "
@@ -967,7 +980,8 @@ class TeapotTrainer:
             plan.append((skip, remainder))
         return plan
 
-    def _walk_source_to_tokens(self, iterator, target: int, label: str) -> int:
+    def _walk_source_to_tokens(self, index, sources, iterators, restarts, target: int, label: str) -> int:
+        """Encode packed tokens on one source, restarting the stream if it exhausts."""
         packed = 0
         progress = tqdm(
             total=target,
@@ -978,12 +992,14 @@ class TeapotTrainer:
         )
         try:
             while packed < target:
-                sample = next(iterator)
+                sample = self._next_sample(index, sources, iterators, restarts)
+                if sample is None:
+                    progress.close()
+                    raise SystemExit(
+                        f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens."
+                    )
                 packed += len(sample["input_ids"])
                 progress.update(len(sample["input_ids"]))
-        except StopIteration:
-            progress.close()
-            raise SystemExit(f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens.")
         finally:
             progress.close()
         return packed
@@ -1069,8 +1085,26 @@ class TeapotTrainer:
         saved_best_behavior = self.best_behavior
         saved_restarts = getattr(self, "_restarts", None)
         saved_phases = list(self._completed_phases)
+        # Park the live pretrain weights on CPU so the SFT copy can fit. On the
+        # 5090, keeping both 777M models + pack-16 compiled activations OOMs.
+        live = _unwrap(model)
+        live_device = next(live.parameters()).device
+        saved_batch = int(self.config.batch_size)
+        saved_accum = int(self.config.grad_accum)
+        # Keep global tokens/step; SFT chats are variable-length and need headroom.
+        sft_batch = min(4, saved_batch)
+        sft_accum = max(1, (saved_batch * saved_accum) // sft_batch)
         side = None
         try:
+            live.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self.config.batch_size = sft_batch
+            self.config.grad_accum = sft_accum
+            print(
+                f"SFT pack {sft_batch}×{sft_accum} (pretrain {saved_batch}×{saved_accum}); "
+                f"live model parked on CPU."
+            )
             side = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.float32, trust_remote_code=True)
             align_tokenizer_ids(side, tokenizer)
             side.to(self.device)
@@ -1109,6 +1143,8 @@ class TeapotTrainer:
                     json.dump(stats, handle, indent=2)
             print(f"Saved SFT checkpoint to {directory}")
         finally:
+            self.config.batch_size = saved_batch
+            self.config.grad_accum = saved_accum
             _set_python_random_state(python_random)
             _restore_torch_rng(torch_rng)
             self.best_loss = saved_best_loss
@@ -1116,12 +1152,23 @@ class TeapotTrainer:
             self._restarts = saved_restarts
             self._completed_phases = saved_phases
             del side
+            side = None
+            import gc
+
+            gc.collect()
             if torch.cuda.is_available():
+                torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-            live = _unwrap(model)
+            live.to(live_device)
+            # CPU round-trip invalidates torch.compile graphs; reset before the
+            # next pretrain step so we do not OOM on stale compiled state.
+            if hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
             live.train()
             if self._checkpointing:
                 live.config.use_cache = False
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def _train_phase(
         self,
@@ -1193,13 +1240,15 @@ class TeapotTrainer:
             if plan is not None:
                 print(
                     f"Seeking {phase_name} per source to the checkpoint produced counts "
-                    f"({sum(produced_target):,} tokens) by skipping parquet shards over HTTP."
+                    f"({sum(produced_target):,} tokens) by skipping shards over HTTP where possible."
                 )
                 iterators = self._open_iterators(sources, tokenizer, skip_shards=[item[0] for item in plan])
                 for index, src in enumerate(sources):
                     remainder = plan[index][1]
                     if remainder:
-                        self._walk_source_to_tokens(iterators[index], remainder, source_key(src))
+                        self._walk_source_to_tokens(
+                            index, sources, iterators, restarts, remainder, source_key(src)
+                        )
                     produced[index] = int(produced_target[index])
                 restarts[:] = list(resume["restarts"])
                 _set_python_random_state(resume["python_random"])
@@ -1331,6 +1380,31 @@ class TeapotTrainer:
                             next_eval += every_tokens
                         else:
                             next_eval += percent_step
+                        # Persist resume immediately after a probe so a post-SFT
+                        # crash does not rewind a full eval interval.
+                        if persist_resume:
+                            self._write_resume(
+                                model,
+                                tokenizer,
+                                optimizer,
+                                {
+                                    "phase": phase_name,
+                                    "phase_done": False,
+                                    "completed_phases": list(self._completed_phases),
+                                    "tokens": tokens,
+                                    "samples_taken": samples_taken,
+                                    "produced": list(produced),
+                                    "restarts": list(restarts),
+                                    "global_step": global_step,
+                                    "micro_steps": micro_steps,
+                                    "next_eval": next_eval,
+                                    "first_loss": first_loss,
+                                    "best_train_loss": best_train_loss,
+                                    "peak_lr": peak_lr,
+                                },
+                            )
+                            progress.write(f"\n[resume checkpoint at {tokens:,} tokens (post-probe)]")
+                            next_resume_tokens = (tokens // resume_every + 1) * resume_every
                         model.train()
                         if plateau:
                             if phase_name == "pretrain":
