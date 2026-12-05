@@ -969,9 +969,8 @@ class TeapotTrainer:
                 f"({skipped_bytes / 1e9:.2f}GB HTTP jump, ~{skipped_est:,} tok), "
                 f"then walk ~{remainder:,} tok on the next shard"
             )
-            if skip <= 0 and target > 100_000_000:
-                print(f"  {source_key(src)}: shard skip would walk the full prefix; refusing the old mixed skip")
-                return None
+            # skip=0 is fine when the first shard alone covers the cursor (common on
+            # FineWeb-scale files). Only refuse multi-hour encode walks.
             if remainder > 6_000_000_000:
                 print(
                     f"  {source_key(src)}: last-shard remainder {remainder:,} is still a multi-hour encode; "
@@ -1086,8 +1085,26 @@ class TeapotTrainer:
         saved_best_behavior = self.best_behavior
         saved_restarts = getattr(self, "_restarts", None)
         saved_phases = list(self._completed_phases)
+        # Park the live pretrain weights on CPU so the SFT copy can fit. On the
+        # 5090, keeping both 777M models + pack-16 compiled activations OOMs.
+        live = _unwrap(model)
+        live_device = next(live.parameters()).device
+        saved_batch = int(self.config.batch_size)
+        saved_accum = int(self.config.grad_accum)
+        # Keep global tokens/step; SFT chats are variable-length and need headroom.
+        sft_batch = min(4, saved_batch)
+        sft_accum = max(1, (saved_batch * saved_accum) // sft_batch)
         side = None
         try:
+            live.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self.config.batch_size = sft_batch
+            self.config.grad_accum = sft_accum
+            print(
+                f"SFT pack {sft_batch}×{sft_accum} (pretrain {saved_batch}×{saved_accum}); "
+                f"live model parked on CPU."
+            )
             side = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.float32, trust_remote_code=True)
             align_tokenizer_ids(side, tokenizer)
             side.to(self.device)
@@ -1126,6 +1143,8 @@ class TeapotTrainer:
                     json.dump(stats, handle, indent=2)
             print(f"Saved SFT checkpoint to {directory}")
         finally:
+            self.config.batch_size = saved_batch
+            self.config.grad_accum = saved_accum
             _set_python_random_state(python_random)
             _restore_torch_rng(torch_rng)
             self.best_loss = saved_best_loss
@@ -1135,7 +1154,7 @@ class TeapotTrainer:
             del side
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            live = _unwrap(model)
+            live.to(live_device)
             live.train()
             if self._checkpointing:
                 live.config.use_cache = False
