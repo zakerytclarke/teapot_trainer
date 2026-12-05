@@ -1152,12 +1152,23 @@ class TeapotTrainer:
             self._restarts = saved_restarts
             self._completed_phases = saved_phases
             del side
+            side = None
+            import gc
+
+            gc.collect()
             if torch.cuda.is_available():
+                torch.cuda.synchronize()
                 torch.cuda.empty_cache()
             live.to(live_device)
+            # CPU round-trip invalidates torch.compile graphs; reset before the
+            # next pretrain step so we do not OOM on stale compiled state.
+            if hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
             live.train()
             if self._checkpointing:
                 live.config.use_cache = False
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def _train_phase(
         self,
@@ -1369,6 +1380,31 @@ class TeapotTrainer:
                             next_eval += every_tokens
                         else:
                             next_eval += percent_step
+                        # Persist resume immediately after a probe so a post-SFT
+                        # crash does not rewind a full eval interval.
+                        if persist_resume:
+                            self._write_resume(
+                                model,
+                                tokenizer,
+                                optimizer,
+                                {
+                                    "phase": phase_name,
+                                    "phase_done": False,
+                                    "completed_phases": list(self._completed_phases),
+                                    "tokens": tokens,
+                                    "samples_taken": samples_taken,
+                                    "produced": list(produced),
+                                    "restarts": list(restarts),
+                                    "global_step": global_step,
+                                    "micro_steps": micro_steps,
+                                    "next_eval": next_eval,
+                                    "first_loss": first_loss,
+                                    "best_train_loss": best_train_loss,
+                                    "peak_lr": peak_lr,
+                                },
+                            )
+                            progress.write(f"\n[resume checkpoint at {tokens:,} tokens (post-probe)]")
+                            next_resume_tokens = (tokens // resume_every + 1) * resume_every
                         model.train()
                         if plateau:
                             if phase_name == "pretrain":
