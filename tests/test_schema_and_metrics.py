@@ -792,19 +792,46 @@ def test_resume_directory_falls_back_when_the_live_dir_is_incomplete():
         assert trainer._read_resume()["tokens"] == 12
 
 
+def test_optimizer_to_device_moves_adam_state():
+    import torch
+    from torch.optim import AdamW
+
+    from teapottrainer.trainer import _optimizer_to_device
+
+    param = torch.nn.Parameter(torch.ones(4))
+    opt = AdamW([param], lr=1e-3)
+    param.grad = torch.ones_like(param)
+    opt.step()
+    before = opt.state[param]["exp_avg"]
+    _optimizer_to_device(opt, torch.device("cpu"))
+    after = opt.state[param]["exp_avg"]
+    assert torch.equal(before.cpu(), after.cpu())
+    assert after.device.type == "cpu"
+    _optimizer_to_device(None, "cpu")
+
+
 def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
     import os
     import random
     import tempfile
 
+    import torch
+
     import teapottrainer.trainer as trainer_mod
     from teapottrainer.trainer import TeapotTrainer
 
-    class _Copy:
+    class _Copy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = type("Cfg", (), {"use_cache": True})()
+            self.devices = []
+
         def to(self, device):
+            self.devices.append(str(device))
             return self
 
-        def train(self):
+        def train(self, mode: bool = True):
             return self
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -857,8 +884,15 @@ def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
         trainer_mod.AutoModelForCausalLM.from_pretrained = lambda *args, **kwargs: _Copy()
         random.seed(7)
         expected_random = random.getstate()
+        live = _Copy()
+        opt_param = torch.nn.Parameter(torch.ones(1))
+        from torch.optim import AdamW
+
+        optimizer = AdamW([opt_param], lr=1e-3)
+        opt_param.grad = torch.ones_like(opt_param)
+        optimizer.step()
         try:
-            trainer._sft_from_base_checkpoint(_Copy(), None, "pretrain_20pct", 10)
+            trainer._sft_from_base_checkpoint(live, None, "pretrain_20pct", 10, optimizer=optimizer)
         finally:
             trainer_mod.AutoModelForCausalLM.from_pretrained = original
         assert len(calls) == 1
@@ -877,6 +911,7 @@ def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
         assert trainer._completed_phases == []
         assert random.getstate() == expected_random
         assert os.path.isfile(os.path.join(tmp, "checkpoints", "pretrain_20pct_sft", "train_stats.json"))
+        assert "cpu" in live.devices
         trainer._sft_from_base_checkpoint(object(), None, "pretrain_20pct", 10)
         assert len(calls) == 1
         os.remove(os.path.join(tmp, "checkpoints", "pretrain_20pct_sft", "metrics.json"))
@@ -1634,14 +1669,21 @@ def test_bridge_checkpoint_gets_a_supervised_copy():
     import os
     import tempfile
 
+    import torch
+
     import teapottrainer.trainer as trainer_mod
     from teapottrainer.trainer import TeapotTrainer
 
-    class _Copy:
+    class _Copy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = type("Cfg", (), {"use_cache": True})()
+
         def to(self, device):
             return self
 
-        def train(self):
+        def train(self, mode: bool = True):
             return self
 
     with tempfile.TemporaryDirectory() as tmp:

@@ -73,6 +73,31 @@ def _unwrap(model):
     return model._orig_mod if hasattr(model, "_orig_mod") else model
 
 
+def _optimizer_to_device(optimizer, device) -> None:
+    """Move Adam state tensors with the parked model so SFT does not share VRAM."""
+    if optimizer is None:
+        return
+    device = torch.device(device)
+    for state in optimizer.state.values():
+        for key, value in list(state.items()):
+            if torch.is_tensor(value):
+                state[key] = value.to(device, non_blocking=False)
+
+
+def _reclaim_cuda_memory() -> None:
+    """Drop cached blocks after parking/unparking so the next pack-16 step fits."""
+    import gc
+
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+    if callable(ipc_collect):
+        ipc_collect()
+
+
 def _numeric_config_changes(saved, config) -> dict[str, float]:
     """Public numeric config fields a before_batch hook assigned this step."""
     if not saved or config is None:
@@ -1047,6 +1072,7 @@ class TeapotTrainer:
         allow_any_name: bool = False,
         honor_flag: bool = True,
         label_suffix: str = "sft",
+        optimizer=None,
     ) -> None:
         """Fine-tune a copy of a saved base checkpoint on a supervised mix.
 
@@ -1056,6 +1082,8 @@ class TeapotTrainer:
         ``required`` runs the copy even when ``sft_at_checkpoints`` is off, which
         is how the end-of-run SFT stays the same pass as these checkpoints.
         ``mix`` selects a different supervised phase than ``config.sft_datasets``.
+        Pass the live ``optimizer`` so its Adam state is parked on CPU with the
+        weights; leaving it on GPU caused post-SFT pack-16 OOMs on the 777M run.
         """
         datasets = list(self.config.sft_datasets if mix is None else mix)
         if not datasets:
@@ -1085,8 +1113,9 @@ class TeapotTrainer:
         saved_best_behavior = self.best_behavior
         saved_restarts = getattr(self, "_restarts", None)
         saved_phases = list(self._completed_phases)
-        # Park the live pretrain weights on CPU so the SFT copy can fit. On the
-        # 5090, keeping both 777M models + pack-16 compiled activations OOMs.
+        # Park live weights AND Adam state on CPU so the SFT copy owns the GPU.
+        # On the 5090, leaving the pretrain optimizer on-device while SFT runs
+        # (and after it returns) fragmentes VRAM and OOMs the next pack-16 step.
         live = _unwrap(model)
         live_device = next(live.parameters()).device
         saved_batch = int(self.config.batch_size)
@@ -1095,15 +1124,21 @@ class TeapotTrainer:
         sft_batch = min(4, saved_batch)
         sft_accum = max(1, (saved_batch * saved_accum) // sft_batch)
         side = None
+        parked = False
         try:
+            # Drop compiled CUDA graphs before the round-trip so they do not hold
+            # VRAM beside the parked Adam state.
+            if hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
+            _optimizer_to_device(optimizer, "cpu")
             live.to("cpu")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            parked = True
+            _reclaim_cuda_memory()
             self.config.batch_size = sft_batch
             self.config.grad_accum = sft_accum
             print(
                 f"SFT pack {sft_batch}×{sft_accum} (pretrain {saved_batch}×{saved_accum}); "
-                f"live model parked on CPU."
+                f"live model+optimizer parked on CPU."
             )
             side = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.float32, trust_remote_code=True)
             align_tokenizer_ids(side, tokenizer)
@@ -1151,24 +1186,25 @@ class TeapotTrainer:
             self.best_behavior = saved_best_behavior
             self._restarts = saved_restarts
             self._completed_phases = saved_phases
+            if side is not None:
+                try:
+                    side.to("cpu")
+                except Exception:
+                    pass
             del side
             side = None
-            import gc
-
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-            live.to(live_device)
-            # CPU round-trip invalidates torch.compile graphs; reset before the
-            # next pretrain step so we do not OOM on stale compiled state.
-            if hasattr(torch, "_dynamo"):
-                torch._dynamo.reset()
-            live.train()
-            if self._checkpointing:
-                live.config.use_cache = False
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _reclaim_cuda_memory()
+            if parked:
+                # Restore weights first, then Adam state, on a clean allocator.
+                live.to(live_device)
+                _optimizer_to_device(optimizer, live_device)
+                if hasattr(torch, "_dynamo"):
+                    torch._dynamo.reset()
+                live.train()
+                if self._checkpointing:
+                    live.config.use_cache = False
+                _reclaim_cuda_memory()
+                print("Pretrain model+optimizer restored to GPU after side SFT.")
 
     def _train_phase(
         self,
@@ -1371,37 +1407,50 @@ class TeapotTrainer:
                             plateau = self._plateau_reached(tokens, flat)
                         else:
                             plateau = False
+                        def _probe_resume_state(next_eval_value):
+                            return {
+                                "phase": phase_name,
+                                "phase_done": False,
+                                "completed_phases": list(self._completed_phases),
+                                "tokens": tokens,
+                                "samples_taken": samples_taken,
+                                "produced": list(produced),
+                                "restarts": list(restarts),
+                                "global_step": global_step,
+                                "micro_steps": micro_steps,
+                                "next_eval": next_eval_value,
+                                "first_loss": first_loss,
+                                "best_train_loss": best_train_loss,
+                                "peak_lr": peak_lr,
+                            }
+
+                        # Persist at the probe token before side SFT so a return-to-
+                        # pretrain OOM only retries the probe, not the prior 100M window.
+                        if persist_resume:
+                            self._write_resume(
+                                model, tokenizer, optimizer, _probe_resume_state(next_eval)
+                            )
+                            progress.write(f"\n[resume checkpoint at {tokens:,} tokens (pre-probe-sft)]")
+                            next_resume_tokens = (tokens // resume_every + 1) * resume_every
                         if on_checkpoint is None:
                             if phase_name in ("pretrain", "bridge"):
-                                self._sft_from_base_checkpoint(model, tokenizer, checkpoint_name, global_step)
+                                self._sft_from_base_checkpoint(
+                                    model,
+                                    tokenizer,
+                                    checkpoint_name,
+                                    global_step,
+                                    optimizer=optimizer,
+                                )
                         else:
                             self._run_hooks(on_checkpoint, model, tokenizer, checkpoint_name, global_step)
                         if every_tokens > 0:
                             next_eval += every_tokens
                         else:
                             next_eval += percent_step
-                        # Persist resume immediately after a probe so a post-SFT
-                        # crash does not rewind a full eval interval.
+                        # Persist again after the probe with the advanced next_eval.
                         if persist_resume:
                             self._write_resume(
-                                model,
-                                tokenizer,
-                                optimizer,
-                                {
-                                    "phase": phase_name,
-                                    "phase_done": False,
-                                    "completed_phases": list(self._completed_phases),
-                                    "tokens": tokens,
-                                    "samples_taken": samples_taken,
-                                    "produced": list(produced),
-                                    "restarts": list(restarts),
-                                    "global_step": global_step,
-                                    "micro_steps": micro_steps,
-                                    "next_eval": next_eval,
-                                    "first_loss": first_loss,
-                                    "best_train_loss": best_train_loss,
-                                    "peak_lr": peak_lr,
-                                },
+                                model, tokenizer, optimizer, _probe_resume_state(next_eval)
                             )
                             progress.write(f"\n[resume checkpoint at {tokens:,} tokens (post-probe)]")
                             next_resume_tokens = (tokens // resume_every + 1) * resume_every
