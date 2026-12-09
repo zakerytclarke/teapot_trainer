@@ -454,6 +454,7 @@ def evaluate_source(
                 metrics["answerable_f1"] = sum(answerable_f1) / len(answerable_f1)
                 metrics["answerable_contains"] = sum(answerable_contains) / len(answerable_contains)
                 metrics["answerable_abstain"] = sum(answerable_abstain) / len(answerable_abstain)
+                metrics["false_refusal"] = metrics["answerable_abstain"]
                 metrics["support_answerable"] = float(len(answerable_f1))
             if unanswerable_abstain:
                 metrics["unanswerable_abstain"] = sum(unanswerable_abstain) / len(unanswerable_abstain)
@@ -483,6 +484,9 @@ def evaluate_source(
         answerable_f1, answerable_contains, answerable_abstain = [], [], []
         unanswerable_abstain = []
         for (row, prompt, answer), prediction in zip(prepared, predictions):
+            # Headline SynthQA scores skip json rows (train mix is no-json too).
+            if str(row.get("type") or "").strip().lower() == "json":
+                continue
             unanswerable = row.get("type") == "unanswerable" or is_abstention(answer)
             abstained = is_abstention(prediction)
             if unanswerable:
@@ -505,6 +509,8 @@ def evaluate_source(
             metrics["answerable_f1"] = sum(answerable_f1) / len(answerable_f1)
             metrics["answerable_contains"] = sum(answerable_contains) / len(answerable_contains)
             metrics["answerable_abstain"] = sum(answerable_abstain) / len(answerable_abstain)
+            # Alias: false refusal == abstaining when the gold is answerable.
+            metrics["false_refusal"] = metrics["answerable_abstain"]
             metrics["support_answerable"] = float(len(answerable_f1))
         if unanswerable_abstain:
             metrics["unanswerable_abstain"] = sum(unanswerable_abstain) / len(unanswerable_abstain)

@@ -73,6 +73,31 @@ def _unwrap(model):
     return model._orig_mod if hasattr(model, "_orig_mod") else model
 
 
+def _optimizer_to_device(optimizer, device) -> None:
+    """Move Adam state tensors with the parked model so SFT does not share VRAM."""
+    if optimizer is None:
+        return
+    device = torch.device(device)
+    for state in optimizer.state.values():
+        for key, value in list(state.items()):
+            if torch.is_tensor(value):
+                state[key] = value.to(device, non_blocking=False)
+
+
+def _reclaim_cuda_memory() -> None:
+    """Drop cached blocks after parking/unparking so the next pack-16 step fits."""
+    import gc
+
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+    if callable(ipc_collect):
+        ipc_collect()
+
+
 def _numeric_config_changes(saved, config) -> dict[str, float]:
     """Public numeric config fields a before_batch hook assigned this step."""
     if not saved or config is None:
@@ -285,7 +310,8 @@ class TeapotTrainer:
             return value
 
         run_hash = hashlib.md5(json.dumps(freeze(safe_dict), sort_keys=True, default=str).encode()).hexdigest()[:6]
-        self.output_dir = f"./runs/teapot-{tokenizer_short}-{run_hash}"
+        override = (self.config.output_dir or "").strip()
+        self.output_dir = override or f"./runs/teapot-{tokenizer_short}-{run_hash}"
         os.makedirs(self.output_dir, exist_ok=True)
         tb_log_path = self.config.logging_dir or os.path.join(self.output_dir, "runs")
         self.writer = SummaryWriter(log_dir=tb_log_path)
@@ -933,7 +959,11 @@ class TeapotTrainer:
         ]
 
     def _parquet_skip_plan(self, sources, produced_target: list[int]) -> list[tuple[int, int]] | None:
-        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None."""
+        """Return (shards_to_skip, last_shard_walk_tokens) per source, or None.
+
+        Multi-file parquet/json shards jump over HTTP; single-file JSON/jsonl
+        sources (StackExchange, Hermes, …) walk packed tokens on that one file.
+        """
         if not sources or not all(is_hf_parquet_source(src) for src in sources):
             return None
         tokens_per_byte = 0.20
@@ -942,22 +972,31 @@ class TeapotTrainer:
             dataset = open_dataset(src, streaming=True)
             dataset = dataset.shuffle(seed=self.config.seed, buffer_size=512)
             files = parquet_shard_files(dataset)
+            target = int(target)
             if len(files) <= 1:
-                print(f"  {source_key(src)}: no parquet shards to skip")
-                return None
+                if target > 6_000_000_000:
+                    print(
+                        f"  {source_key(src)}: single-shard walk {target:,} would be multi-hour; refusing"
+                    )
+                    return None
+                print(
+                    f"  {source_key(src)}: single shard (no HTTP jump); "
+                    f"walk ~{target:,} tok from the start"
+                )
+                plan.append((0, target))
+                continue
             sizes = parquet_shard_sizes(files)
-            skip = shards_to_skip(sizes, int(target), tokens_per_byte)
+            skip = shards_to_skip(sizes, target, tokens_per_byte)
             skipped_est = int(sum(sizes[:skip]) * tokens_per_byte)
-            remainder = max(0, int(target) - skipped_est)
+            remainder = max(0, target - skipped_est)
             skipped_bytes = sum(sizes[:skip])
             print(
-                f"  {source_key(src)}: skip {skip}/{len(files)} parquet shards "
+                f"  {source_key(src)}: skip {skip}/{len(files)} shards "
                 f"({skipped_bytes / 1e9:.2f}GB HTTP jump, ~{skipped_est:,} tok), "
                 f"then walk ~{remainder:,} tok on the next shard"
             )
-            if skip <= 0 and int(target) > 100_000_000:
-                print(f"  {source_key(src)}: shard skip would walk the full prefix; refusing the old mixed skip")
-                return None
+            # skip=0 is fine when the first shard alone covers the cursor (common on
+            # FineWeb-scale files). Only refuse multi-hour encode walks.
             if remainder > 6_000_000_000:
                 print(
                     f"  {source_key(src)}: last-shard remainder {remainder:,} is still a multi-hour encode; "
@@ -967,7 +1006,8 @@ class TeapotTrainer:
             plan.append((skip, remainder))
         return plan
 
-    def _walk_source_to_tokens(self, iterator, target: int, label: str) -> int:
+    def _walk_source_to_tokens(self, index, sources, iterators, restarts, target: int, label: str) -> int:
+        """Encode packed tokens on one source, restarting the stream if it exhausts."""
         packed = 0
         progress = tqdm(
             total=target,
@@ -978,12 +1018,14 @@ class TeapotTrainer:
         )
         try:
             while packed < target:
-                sample = next(iterator)
+                sample = self._next_sample(index, sources, iterators, restarts)
+                if sample is None:
+                    progress.close()
+                    raise SystemExit(
+                        f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens."
+                    )
                 packed += len(sample["input_ids"])
                 progress.update(len(sample["input_ids"]))
-        except StopIteration:
-            progress.close()
-            raise SystemExit(f"Resume shard-walk for {label} ran out of data at {packed:,} of {target:,} tokens.")
         finally:
             progress.close()
         return packed
@@ -1031,6 +1073,7 @@ class TeapotTrainer:
         allow_any_name: bool = False,
         honor_flag: bool = True,
         label_suffix: str = "sft",
+        optimizer=None,
     ) -> None:
         """Fine-tune a copy of a saved base checkpoint on a supervised mix.
 
@@ -1040,6 +1083,8 @@ class TeapotTrainer:
         ``required`` runs the copy even when ``sft_at_checkpoints`` is off, which
         is how the end-of-run SFT stays the same pass as these checkpoints.
         ``mix`` selects a different supervised phase than ``config.sft_datasets``.
+        Pass the live ``optimizer`` so its Adam state is parked on CPU with the
+        weights; leaving it on GPU caused post-SFT pack-16 OOMs on the 777M run.
         """
         datasets = list(self.config.sft_datasets if mix is None else mix)
         if not datasets:
@@ -1069,8 +1114,33 @@ class TeapotTrainer:
         saved_best_behavior = self.best_behavior
         saved_restarts = getattr(self, "_restarts", None)
         saved_phases = list(self._completed_phases)
+        # Park live weights AND Adam state on CPU so the SFT copy owns the GPU.
+        # On the 5090, leaving the pretrain optimizer on-device while SFT runs
+        # (and after it returns) fragmentes VRAM and OOMs the next pack-16 step.
+        live = _unwrap(model)
+        live_device = next(live.parameters()).device
+        saved_batch = int(self.config.batch_size)
+        saved_accum = int(self.config.grad_accum)
+        # Keep global tokens/step; SFT chats are variable-length and need headroom.
+        sft_batch = min(4, saved_batch)
+        sft_accum = max(1, (saved_batch * saved_accum) // sft_batch)
         side = None
+        parked = False
         try:
+            # Drop compiled CUDA graphs before the round-trip so they do not hold
+            # VRAM beside the parked Adam state.
+            if hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
+            _optimizer_to_device(optimizer, "cpu")
+            live.to("cpu")
+            parked = True
+            _reclaim_cuda_memory()
+            self.config.batch_size = sft_batch
+            self.config.grad_accum = sft_accum
+            print(
+                f"SFT pack {sft_batch}×{sft_accum} (pretrain {saved_batch}×{saved_accum}); "
+                f"live model+optimizer parked on CPU."
+            )
             side = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.float32, trust_remote_code=True)
             align_tokenizer_ids(side, tokenizer)
             side.to(self.device)
@@ -1109,19 +1179,33 @@ class TeapotTrainer:
                     json.dump(stats, handle, indent=2)
             print(f"Saved SFT checkpoint to {directory}")
         finally:
+            self.config.batch_size = saved_batch
+            self.config.grad_accum = saved_accum
             _set_python_random_state(python_random)
             _restore_torch_rng(torch_rng)
             self.best_loss = saved_best_loss
             self.best_behavior = saved_best_behavior
             self._restarts = saved_restarts
             self._completed_phases = saved_phases
+            if side is not None:
+                try:
+                    side.to("cpu")
+                except Exception:
+                    pass
             del side
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            live = _unwrap(model)
-            live.train()
-            if self._checkpointing:
-                live.config.use_cache = False
+            side = None
+            _reclaim_cuda_memory()
+            if parked:
+                # Restore weights first, then Adam state, on a clean allocator.
+                live.to(live_device)
+                _optimizer_to_device(optimizer, live_device)
+                if hasattr(torch, "_dynamo"):
+                    torch._dynamo.reset()
+                live.train()
+                if self._checkpointing:
+                    live.config.use_cache = False
+                _reclaim_cuda_memory()
+                print("Pretrain model+optimizer restored to GPU after side SFT.")
 
     def _train_phase(
         self,
@@ -1193,13 +1277,15 @@ class TeapotTrainer:
             if plan is not None:
                 print(
                     f"Seeking {phase_name} per source to the checkpoint produced counts "
-                    f"({sum(produced_target):,} tokens) by skipping parquet shards over HTTP."
+                    f"({sum(produced_target):,} tokens) by skipping shards over HTTP where possible."
                 )
                 iterators = self._open_iterators(sources, tokenizer, skip_shards=[item[0] for item in plan])
                 for index, src in enumerate(sources):
                     remainder = plan[index][1]
                     if remainder:
-                        self._walk_source_to_tokens(iterators[index], remainder, source_key(src))
+                        self._walk_source_to_tokens(
+                            index, sources, iterators, restarts, remainder, source_key(src)
+                        )
                     produced[index] = int(produced_target[index])
                 restarts[:] = list(resume["restarts"])
                 _set_python_random_state(resume["python_random"])
@@ -1322,15 +1408,53 @@ class TeapotTrainer:
                             plateau = self._plateau_reached(tokens, flat)
                         else:
                             plateau = False
+                        def _probe_resume_state(next_eval_value):
+                            return {
+                                "phase": phase_name,
+                                "phase_done": False,
+                                "completed_phases": list(self._completed_phases),
+                                "tokens": tokens,
+                                "samples_taken": samples_taken,
+                                "produced": list(produced),
+                                "restarts": list(restarts),
+                                "global_step": global_step,
+                                "micro_steps": micro_steps,
+                                "next_eval": next_eval_value,
+                                "first_loss": first_loss,
+                                "best_train_loss": best_train_loss,
+                                "peak_lr": peak_lr,
+                            }
+
+                        # Persist at the probe token before side SFT so a return-to-
+                        # pretrain OOM only retries the probe, not the prior 100M window.
+                        if persist_resume:
+                            self._write_resume(
+                                model, tokenizer, optimizer, _probe_resume_state(next_eval)
+                            )
+                            progress.write(f"\n[resume checkpoint at {tokens:,} tokens (pre-probe-sft)]")
+                            next_resume_tokens = (tokens // resume_every + 1) * resume_every
                         if on_checkpoint is None:
                             if phase_name in ("pretrain", "bridge"):
-                                self._sft_from_base_checkpoint(model, tokenizer, checkpoint_name, global_step)
+                                self._sft_from_base_checkpoint(
+                                    model,
+                                    tokenizer,
+                                    checkpoint_name,
+                                    global_step,
+                                    optimizer=optimizer,
+                                )
                         else:
                             self._run_hooks(on_checkpoint, model, tokenizer, checkpoint_name, global_step)
                         if every_tokens > 0:
                             next_eval += every_tokens
                         else:
                             next_eval += percent_step
+                        # Persist again after the probe with the advanced next_eval.
+                        if persist_resume:
+                            self._write_resume(
+                                model, tokenizer, optimizer, _probe_resume_state(next_eval)
+                            )
+                            progress.write(f"\n[resume checkpoint at {tokens:,} tokens (post-probe)]")
+                            next_resume_tokens = (tokens // resume_every + 1) * resume_every
                         model.train()
                         if plateau:
                             if phase_name == "pretrain":
@@ -1492,7 +1616,7 @@ class TeapotTrainer:
                 checkpoint_name,
                 step,
                 required=required,
-                mix=list(phase.datasets),
+                mix=self._datasets_for_phase(phase),
                 peak_lr=self._phase_peak_lr(phase),
                 allow_any_name=True,
                 honor_flag=False,

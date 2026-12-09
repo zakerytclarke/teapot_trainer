@@ -149,6 +149,9 @@ class TrainingConfig(BaseModel):
     weight_decay: float = 0.1
     compile: bool = True
     logging_dir: Optional[str] = None
+    # When set, skip the recipe hash directory and write into this path. Used to
+    # keep a live multi-week run on one folder after the probe mix changes.
+    output_dir: Optional[str] = None
     
     eval_every_percent: float = 5.0
     # When positive, checkpoint every this many tokens instead of by percent.

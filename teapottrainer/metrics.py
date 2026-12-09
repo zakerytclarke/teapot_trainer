@@ -548,3 +548,9 @@ HIGHER_IS_BETTER = (
     "choice_accuracy",
     "contains",
 )
+
+# Lower is better; printed next to unanswerable abstain on QnA evals.
+LOWER_IS_BETTER = (
+    "answerable_abstain",
+    "false_refusal",
+)

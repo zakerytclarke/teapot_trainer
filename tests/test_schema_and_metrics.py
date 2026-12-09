@@ -41,6 +41,7 @@ LOCKED_TRAINING_FIELDS = {
     "weight_decay",
     "compile",
     "logging_dir",
+    "output_dir",
     "eval_every_percent",
     "eval_every_tokens",
     "plateau_window_tokens",
@@ -200,10 +201,10 @@ def test_train_script_uses_the_same_constructor():
     assert ("teapotai/synthqa", None) in names
     assert ("teapotai/teapot-chat", None) in names
     assert ("NousResearch/hermes-function-calling-v1", "func_calling") in names
-    assert ("nvidia/When2Call", "train_sft") not in names
-    assert ("tatsu-lab/alpaca", None) not in names
-    assert ("HuggingFaceTB/smoltalk", "everyday-conversations") in names
-    assert ("HuggingFaceTB/smoltalk", "smol-rewrite") in names
+    assert ("nvidia/When2Call", "train_sft") in names  # subset train_sft
+    assert ("tatsu-lab/alpaca", None) in names
+    assert ("HuggingFaceTB/smoltalk", "everyday-conversations") not in names
+    assert ("HuggingFaceTB/smoltalk", "smol-rewrite") not in names
     answerable = next(
         spec.target_tokens
         for spec in config.sft_datasets
@@ -214,8 +215,14 @@ def test_train_script_uses_the_same_constructor():
         for spec in config.sft_datasets
         if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_unanswerable"
     )
-    assert answerable == 3_300_000
-    assert unanswerable == 400_000
+    contrastive = next(
+        spec.target_tokens
+        for spec in config.sft_datasets
+        if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_squad_contrastive"
+    )
+    assert answerable == 5_000_000
+    assert unanswerable == 1_400_000
+    assert contrastive == 1_900_000
     synth_answerable = next(
         spec
         for spec in config.sft_datasets
@@ -227,15 +234,32 @@ def test_train_script_uses_the_same_constructor():
         if spec.source.chat_template_fn and spec.source.chat_template_fn.__name__ == "format_synthqa_unanswerable"
     )
     teapot = next(spec for spec in config.sft_datasets if spec.source.name == "teapotai/teapot-chat")
-    assert synth_answerable.target_tokens == 1_800_000
+    assert synth_answerable.target_tokens == 8_000_000
     assert synth_answerable.weight == 4.0
-    assert synth_unanswerable.target_tokens == 800_000
+    assert synth_unanswerable.target_tokens == 1_100_000
     assert synth_unanswerable.weight == 4.0
-    assert teapot.target_tokens == 1_300_000
+    assert teapot.target_tokens == 18_000_000
     assert teapot.weight == 4.0
+    ultrachat_tokens = next(
+        spec.target_tokens for spec in config.sft_datasets if spec.source.name == "HuggingFaceH4/ultrachat_200k"
+    )
+    assert ultrachat_tokens == 6_300_000
     replay = next(spec.target_tokens for spec in config.sft_datasets if spec.source.name == "HuggingFaceFW/fineweb-edu")
-    assert replay == 1_600_000
-    assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
+    assert replay == 20_000_000
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 100_000_000
+    # QnA abstain targets (unanswerable + contrastive) stay ≤25% of QnA.
+    qna = abstain = 0
+    for spec in config.sft_datasets:
+        name = spec.source.name
+        fn = getattr(spec.source.chat_template_fn, "__name__", "") or ""
+        if name in {"teapotai/synthqa", "rajpurkar/squad_v2"} or "hotpot" in name or name in {
+            "ucinlp/drop",
+            "stanfordnlp/coqa",
+        }:
+            qna += spec.target_tokens
+            if "unanswerable" in fn or "contrastive" in fn:
+                abstain += spec.target_tokens
+    assert qna > 0 and abstain / qna <= 0.25
     eval_names = [(spec.source.name, spec.source.split) for spec in config.eval_datasets]
     assert ("teapotai/synthqa", "test") in eval_names
     assert ("teapotai/teapot-chat", "train") in eval_names
@@ -666,6 +690,25 @@ def test_shards_to_skip_leaves_a_last_shard_walk():
     assert shards_to_skip(sizes, 0) == 0
 
 
+def test_parquet_shard_files_reads_json_base_files():
+    from types import SimpleNamespace
+
+    from teapottrainer.datasets import parquet_shard_files
+
+    class _Inner:
+        kwargs = {
+            "base_files": [
+                "hf://datasets/allenai/peS2o@main/data/v2/train-00000-of-00020.json.gz",
+                "hf://datasets/allenai/peS2o@main/data/v2/train-00001-of-00020.json.gz",
+            ]
+        }
+
+    dataset = SimpleNamespace(_ex_iterable=_Inner())
+    files = parquet_shard_files(dataset)
+    assert len(files) == 2
+    assert files[0].endswith("train-00000-of-00020.json.gz")
+
+
 def test_fast_forward_rejects_a_cursor_that_does_not_match():
     import json
     import random
@@ -773,19 +816,46 @@ def test_resume_directory_falls_back_when_the_live_dir_is_incomplete():
         assert trainer._read_resume()["tokens"] == 12
 
 
+def test_optimizer_to_device_moves_adam_state():
+    import torch
+    from torch.optim import AdamW
+
+    from teapottrainer.trainer import _optimizer_to_device
+
+    param = torch.nn.Parameter(torch.ones(4))
+    opt = AdamW([param], lr=1e-3)
+    param.grad = torch.ones_like(param)
+    opt.step()
+    before = opt.state[param]["exp_avg"]
+    _optimizer_to_device(opt, torch.device("cpu"))
+    after = opt.state[param]["exp_avg"]
+    assert torch.equal(before.cpu(), after.cpu())
+    assert after.device.type == "cpu"
+    _optimizer_to_device(None, "cpu")
+
+
 def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
     import os
     import random
     import tempfile
 
+    import torch
+
     import teapottrainer.trainer as trainer_mod
     from teapottrainer.trainer import TeapotTrainer
 
-    class _Copy:
+    class _Copy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = type("Cfg", (), {"use_cache": True})()
+            self.devices = []
+
         def to(self, device):
+            self.devices.append(str(device))
             return self
 
-        def train(self):
+        def train(self, mode: bool = True):
             return self
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -838,8 +908,15 @@ def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
         trainer_mod.AutoModelForCausalLM.from_pretrained = lambda *args, **kwargs: _Copy()
         random.seed(7)
         expected_random = random.getstate()
+        live = _Copy()
+        opt_param = torch.nn.Parameter(torch.ones(1))
+        from torch.optim import AdamW
+
+        optimizer = AdamW([opt_param], lr=1e-3)
+        opt_param.grad = torch.ones_like(opt_param)
+        optimizer.step()
         try:
-            trainer._sft_from_base_checkpoint(_Copy(), None, "pretrain_20pct", 10)
+            trainer._sft_from_base_checkpoint(live, None, "pretrain_20pct", 10, optimizer=optimizer)
         finally:
             trainer_mod.AutoModelForCausalLM.from_pretrained = original
         assert len(calls) == 1
@@ -858,6 +935,7 @@ def test_sft_at_checkpoints_trains_a_copy_and_restores_pretrain_state():
         assert trainer._completed_phases == []
         assert random.getstate() == expected_random
         assert os.path.isfile(os.path.join(tmp, "checkpoints", "pretrain_20pct_sft", "train_stats.json"))
+        assert "cpu" in live.devices
         trainer._sft_from_base_checkpoint(object(), None, "pretrain_20pct", 10)
         assert len(calls) == 1
         os.remove(os.path.join(tmp, "checkpoints", "pretrain_20pct_sft", "metrics.json"))
@@ -1254,6 +1332,41 @@ def test_abstaining_on_an_answerable_question_lowers_the_score():
     assert answer > abstain
 
 
+def test_synthqa_skips_json_and_balances_booleans():
+    from teapottrainer.formatting import ABSTAIN_TEXT, format_synthqa, format_synthqa_answerable
+
+    json_row = {
+        "type": "json",
+        "context": "The museum opened in 1902.",
+        "question": "When did it open?",
+        "answer": "1902",
+    }
+    assert format_synthqa(json_row) is None
+    assert format_synthqa_answerable(json_row) is None
+
+    kept = {"true": 0, "false": 0}
+    for index in range(400):
+        answer = "TRUE" if index % 2 == 0 else "FALSE"
+        row = {
+            "type": "boolean",
+            "context": f"Fact {index}: the sky is blue.",
+            "question": f"Is statement {index} true?",
+            "answer": answer,
+        }
+        pair = format_synthqa(row)
+        if pair is None:
+            continue
+        kept[answer.lower()] += 1
+    assert kept["true"] > 0 and kept["false"] > 0
+    # Hash-balanced keep; allow small sampling noise on a few hundred rows.
+    assert abs(kept["true"] - kept["false"]) <= 25
+
+    unans = format_synthqa(
+        {"type": "unanswerable", "context": "Harbor Town.", "question": "Who funded it?", "answer": ""}
+    )
+    assert unans is not None and unans[1] == ABSTAIN_TEXT
+
+
 def test_synthqa_and_teapot_chat_prompts():
     from teapottrainer.formatting import format_synthqa, format_teapot_chat
 
@@ -1615,14 +1728,21 @@ def test_bridge_checkpoint_gets_a_supervised_copy():
     import os
     import tempfile
 
+    import torch
+
     import teapottrainer.trainer as trainer_mod
     from teapottrainer.trainer import TeapotTrainer
 
-    class _Copy:
+    class _Copy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = type("Cfg", (), {"use_cache": True})()
+
         def to(self, device):
             return self
 
-        def train(self):
+        def train(self, mode: bool = True):
             return self
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1674,8 +1794,8 @@ def test_ultrachat_and_alpaca_are_supervised_presets():
 
     config = build_config()
     assert ULTRACHAT.name in {spec.source.name for spec in config.sft_datasets}
-    # 777M mid-train probes drop Alpaca; preset itself stays supervised.
-    assert ALPACA.name not in {spec.source.name for spec in config.sft_datasets}
+    # 100M 135M-shaped probe includes Alpaca; pretrain still does not.
+    assert ALPACA.name in {spec.source.name for spec in config.sft_datasets}
     assert ALPACA.name not in {
         spec.source.name for spec in config.pretrain_datasets + config.bridge_datasets
     }
@@ -1970,7 +2090,7 @@ def test_explicit_recipe_keeps_the_legacy_run_directory():
     assert config.phases[0].token_budget == 28_700_000_000
     assert config.phases[0].early_stop.window_tokens == 20_000_000_000
     assert config.phases[0].checkpoint.every_tokens == 2_870_000_000
-    assert sum(spec.target_tokens for spec in config.sft_datasets) == 32_000_000
+    assert sum(spec.target_tokens for spec in config.sft_datasets) == 100_000_000
     assert SHIPPED_PARAMS == 776_586_624
     previous = os.getcwd()
     workspace = tempfile.mkdtemp()
