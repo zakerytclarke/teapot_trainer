@@ -310,7 +310,8 @@ class TeapotTrainer:
             return value
 
         run_hash = hashlib.md5(json.dumps(freeze(safe_dict), sort_keys=True, default=str).encode()).hexdigest()[:6]
-        self.output_dir = f"./runs/teapot-{tokenizer_short}-{run_hash}"
+        override = (self.config.output_dir or "").strip()
+        self.output_dir = override or f"./runs/teapot-{tokenizer_short}-{run_hash}"
         os.makedirs(self.output_dir, exist_ok=True)
         tb_log_path = self.config.logging_dir or os.path.join(self.output_dir, "runs")
         self.writer = SummaryWriter(log_dir=tb_log_path)
@@ -1615,7 +1616,7 @@ class TeapotTrainer:
                 checkpoint_name,
                 step,
                 required=required,
-                mix=list(phase.datasets),
+                mix=self._datasets_for_phase(phase),
                 peak_lr=self._phase_peak_lr(phase),
                 allow_any_name=True,
                 honor_flag=False,

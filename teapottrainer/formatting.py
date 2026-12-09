@@ -479,19 +479,54 @@ def _as_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _synthqa_is_json(row: dict) -> bool:
+    return str(row.get("type") or "").strip().lower() == "json"
+
+
+def _synthqa_boolean_polarity(answer: str) -> str | None:
+    text = (answer or "").strip().lower()
+    if text in {"true", "yes"}:
+        return "true"
+    if text in {"false", "no"}:
+        return "false"
+    return None
+
+
+def _keep_balanced_boolean(row: dict, answer: str) -> bool:
+    """Downsample boolean rows to ~50/50 True/False by question hash.
+
+    Keeps true answers on even digests and false answers on odd digests so a
+    skewed SynthQA boolean prior cannot dominate the supervised stream.
+    """
+    polarity = _synthqa_boolean_polarity(answer)
+    if polarity is None:
+        return True
+    digest = hashlib.sha256(
+        f"{row.get('question') or ''}\n{row.get('context') or ''}".encode()
+    ).digest()[0]
+    want_true = digest % 2 == 0
+    return (polarity == "true") == want_true
+
+
 def format_synthqa_answerable(row: dict) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
     if row.get("type") == "unanswerable" or not _as_text(row.get("answer")):
         return None
     return format_synthqa(row)
 
 
 def format_synthqa_unanswerable(row: dict) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
     if row.get("type") != "unanswerable" and _as_text(row.get("answer")):
         return None
     return format_synthqa(row)
 
 
 def format_synthqa(row: dict) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
     context = _as_text(row.get("context"))
     question = _as_text(row.get("question"))
     if not context or not question:
@@ -499,6 +534,8 @@ def format_synthqa(row: dict) -> tuple[str, str] | None:
     answer = _as_text(row.get("answer"))
     if row.get("type") == "unanswerable" or not answer:
         answer = ABSTAIN_TEXT
+    elif str(row.get("type") or "").strip().lower() == "boolean" and not _keep_balanced_boolean(row, answer):
+        return None
     return _rag_prompt(context, question), answer
 
 
@@ -559,6 +596,8 @@ def format_squad_contrastive(row: dict) -> tuple[str, str] | None:
 
 
 def format_synthqa_contrastive(row: dict) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
     if row.get("type") == "unanswerable" or not _as_text(row.get("answer")):
         return None
     context = _as_text(row.get("context"))
