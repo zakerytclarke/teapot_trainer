@@ -356,13 +356,23 @@ class TeapotTrainer:
             raise SystemExit(f"checkpoint does not match the model config:\n  {detail}")
         custom_cls = self.m_cfg.custom_model_cls
         if self.m_cfg.model_type.lower() == "custom" and custom_cls is not None and not isinstance(loaded, custom_cls):
-            print(f"Copying {type(loaded).__name__} weights into {custom_cls.__name__}.")
+            import teapottrainer as _teapot_pkg
+
+            print(
+                f"Copying {type(loaded).__name__} weights into {custom_cls.__name__} "
+                f"(teapottrainer {_teapot_pkg.__version__})."
+            )
             rows = loaded.get_input_embeddings().weight.shape[0]
             model = self._build_model(vocab_size=max(len(tokenizer), int(rows)))
-            # teapot1beta bundles a 384-d text embedder under embedder_name
-            # ``teapot_embedding``. A fresh TeapotVL build may construct a
-            # different default tower; reuse the checkpoint module so shapes match.
+            # teapot1beta bundles a 384-d text embedder (``teapot_embedding``).
+            # A fresh TeapotVL build may construct a different default tower
+            # (often 768-d). Always reuse the checkpoint module and never feed
+            # embedder.* through load_state_dict — PyTorch raises on size
+            # mismatches even when strict=False.
             if hasattr(loaded, "embedder") and hasattr(model, "embedder"):
+                src_shape = tuple(loaded.embedder.embeddings.word_embeddings.weight.shape)
+                dst_shape = tuple(model.embedder.embeddings.word_embeddings.weight.shape)
+                print(f"Replacing embedder {dst_shape} with checkpoint embedder {src_shape}.")
                 model.embedder = loaded.embedder
                 if getattr(loaded.config, "embedder_config", None) is not None:
                     model.config.embedder_config = loaded.config.embedder_config
@@ -374,39 +384,37 @@ class TeapotTrainer:
                     if hasattr(loaded.config, pack_key):
                         setattr(model.config, pack_key, getattr(loaded.config, pack_key))
             if hasattr(loaded, "rag_recency_bias"):
-                # Hub teapot checkpoints train a scalar recency slope; keep it.
                 model.rag_recency_bias = loaded.rag_recency_bias
 
-            # PyTorch still errors on size mismatches when strict=False, so only
-            # copy tensors whose names and shapes already exist on the target.
+            skip_prefixes = ("embedder.", "vision.", "vision_projector.")
             target = model.state_dict()
             source = loaded.state_dict()
             compatible = {
                 key: value
                 for key, value in source.items()
-                if key in target and tuple(target[key].shape) == tuple(value.shape)
+                if key in target
+                and not key.startswith(skip_prefixes)
+                and tuple(target[key].shape) == tuple(value.shape)
             }
             skipped = sorted(set(source) - set(compatible))
             if skipped:
                 print(
-                    f"Skipped {len(skipped)} checkpoint tensors with missing or "
-                    f"mismatched shapes (e.g. hub-only packer fields)."
+                    f"Skipped {len(skipped)} checkpoint tensors "
+                    f"(embedder/vision graft or shape mismatch)."
                 )
             missing, unexpected = model.load_state_dict(compatible, strict=False)
             tied = {"lm_head.weight"} if getattr(model.config, "tie_word_embeddings", False) else set()
-            grafted = ("embedder.", "vision.", "vision_projector.")
             bad_missing = [
                 key
                 for key in missing
-                if key not in tied and not key.startswith(grafted)
+                if key not in tied and not key.startswith(skip_prefixes)
             ]
-            # Compatible subset should not introduce unexpected keys.
             if bad_missing or unexpected:
                 raise SystemExit(
                     "Checkpoint tensors do not match the custom model.\n"
                     f"  missing: {bad_missing}\n  unexpected: {list(unexpected)}"
                 )
-            kept = [key for key in missing if key.startswith(grafted)]
+            kept = [key for key in missing if key.startswith(skip_prefixes)]
             print(f"Grafted modules stay as initialized ({len(kept)} tensors were not in the checkpoint).")
             del loaded
             if torch.cuda.is_available():

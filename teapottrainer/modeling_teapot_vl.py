@@ -189,6 +189,20 @@ class TeapotVLForCausalLM(TeapotForCausalLM):
             self._vision_processor = AutoProcessor.from_pretrained(name)
         return self._vision_processor
 
+    def _embedder_tokenizer(self):
+        """Resolve the text-retriever tokenizer (hub folder or teapot1beta subfolder)."""
+        if self._embedder_tokenizer_obj is None:
+            from transformers import AutoTokenizer
+
+            name = getattr(self.config, "embedder_name", None) or "teapotai/teapotembedding"
+            try:
+                self._embedder_tokenizer_obj = AutoTokenizer.from_pretrained(name)
+            except Exception:
+                self._embedder_tokenizer_obj = AutoTokenizer.from_pretrained(
+                    "teapotai/teapot1beta", subfolder="teapot_embedding"
+                )
+        return self._embedder_tokenizer_obj
+
     def ensure_image_token(self, tokenizer) -> int:
         """Register ``<image>`` on the tokenizer and resize LM embeddings if needed."""
         token = getattr(self.config, "image_token", IMAGE_TOKEN) or IMAGE_TOKEN
@@ -449,6 +463,35 @@ class TeapotVLForCausalLM(TeapotForCausalLM):
         return tokenizer.decode(out[0], skip_special_tokens=True)
 
 
+def _teapot1beta_embedder_fields() -> dict:
+    """Use the 384-d embedder config shipped with teapot1beta when available.
+
+    A bare ``teapotai/teapotembedding`` pull can be a different width than the
+    tower bundled inside ``teapotai/teapot1beta`` (384). Building TeapotVL with
+    that Hub default causes ``load_state_dict`` size mismatches on graft.
+    """
+    try:
+        import json
+
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download("teapotai/teapot1beta", "config.json")
+        hub = json.loads(Path(path).read_text())
+    except Exception:
+        return {}
+    out = {}
+    if isinstance(hub.get("embedder_config"), dict):
+        out["embedder_config"] = dict(hub["embedder_config"])
+    if hub.get("embedder_name"):
+        out["embedder_name"] = hub["embedder_name"]
+    if hub.get("embedder_max_length") is not None:
+        out["embedder_max_length"] = hub["embedder_max_length"]
+    for key in ("pack_top_k", "pack_context_length", "rag_retriever"):
+        if key in hub:
+            out[key] = hub[key]
+    return out
+
+
 def build_vl_config(**kwargs) -> TeapotVLConfig:
     """Same 16×768 RAG shape as ``build_rag_config``, plus vision defaults."""
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -462,6 +505,9 @@ def build_vl_config(**kwargs) -> TeapotVLConfig:
     data.setdefault("freeze_vision", True)
     data.setdefault("freeze_embedder", True)
     data.pop("architectures", None)
+    # Prefer teapot1beta's embedder architecture (usually 384-d BERT).
+    for key, value in _teapot1beta_embedder_fields().items():
+        data[key] = value
     config = TeapotVLConfig(**data)
     AutoConfig.register("teapot_vl", TeapotVLConfig, exist_ok=True)
     AutoModelForCausalLM.register(TeapotVLConfig, TeapotVLForCausalLM, exist_ok=True)
