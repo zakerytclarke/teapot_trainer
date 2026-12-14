@@ -21,6 +21,15 @@ ABSTAIN_TEXT = "The context does not contain the answer."
 NO_REFERENCE = "<no_reference>"
 TOOLS_PRESENT_REFUSAL = "I cannot answer that with the available tools."
 
+# Placeholder expanded into visual tokens by ``TeapotVLForCausalLM``.
+IMAGE_TOKEN = "<image>"
+VISION_SYSTEM = (
+    "You are Teapot. Use the image to answer. "
+    "Read charts, text, and objects carefully. Be concise."
+)
+# Encoded train rows carry the PIL image under this key (not a HF column).
+IMAGE_ROW_KEY = "_teapot_image"
+
 RAG_SYSTEM = (
     "Answer the question using only the context. "
     f"If the context does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
@@ -625,6 +634,76 @@ def format_teapot_chat(row: dict) -> tuple[str, str] | None:
         ]
     )
     return prompt, response
+
+
+def _vision_prompt(user: str, system: str = VISION_SYSTEM) -> str:
+    return render_prompt(
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": f"{IMAGE_TOKEN}\n{user}"},
+        ]
+    )
+
+
+def _first_answer(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list) and value:
+        return _first_answer(value[0])
+    if isinstance(value, dict):
+        for key in ("text", "raw", "caption", "answer", "label"):
+            if key in value:
+                return _first_answer(value[key])
+    return str(value).strip()
+
+
+def format_chartqa(row: dict) -> tuple[str, str] | None:
+    question = _as_text(row.get("query") or row.get("question"))
+    answer = _first_answer(row.get("label") or row.get("answer"))
+    if not question or not answer:
+        return None
+    system = VISION_SYSTEM + " Prefer a short number, yes/no, or label from the chart."
+    return _vision_prompt(f"Look at the chart and answer: {question}", system), answer
+
+
+def format_textvqa(row: dict) -> tuple[str, str] | None:
+    question = _as_text(row.get("question"))
+    answers = row.get("answers") or row.get("answer") or []
+    if isinstance(answers, dict):
+        answers = answers.get("text") or []
+    if isinstance(answers, str):
+        answers = [answers]
+    answer = ""
+    if answers:
+        as_text = [str(item).strip() for item in answers if str(item).strip()]
+        if as_text:
+            answer = max(set(as_text), key=list(as_text).count)
+    if not question or not answer:
+        return None
+    return _vision_prompt(f"Read any text in the image if needed and answer: {question}"), answer
+
+
+def format_coco_caption(row: dict) -> tuple[str, str] | None:
+    caps = row.get("sentences") or row.get("annotations") or row.get("captions") or row.get("caption")
+    if isinstance(caps, dict):
+        caps = caps.get("raw") or caps.get("text") or []
+    if isinstance(caps, str):
+        caps = [caps]
+    if caps and isinstance(caps[0], dict):
+        caps = [item.get("raw") or item.get("caption") or "" for item in caps]
+    caps = [str(item).strip() for item in (caps or []) if str(item).strip()]
+    if not caps:
+        return None
+    prompts = (
+        "What is in this image?",
+        "Identify the main objects in the image.",
+        "Describe the image briefly.",
+    )
+    digest = hashlib.sha256((caps[0])[:200].encode()).digest()
+    user = prompts[int.from_bytes(digest[:2], "big") % len(prompts)]
+    return _vision_prompt(user), caps[0]
 
 
 def _chat_prompt(user: str) -> str:

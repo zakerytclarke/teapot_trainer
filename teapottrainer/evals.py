@@ -66,6 +66,14 @@ def task_kind(src: DatasetSourceConfig) -> str:
         return "synthqa"
     if "teapot-chat" in name or "teapot_chat" in name:
         return "chat"
+    if "chartqa" in name:
+        return "chartqa"
+    if "textvqa" in name:
+        return "textvqa"
+    if "coco" in name and "caption" in (subset or name):
+        return "coco"
+    if metric in {"chartqa", "textvqa", "coco", "vqa"}:
+        return str(metric)
     if "apigen" in subset:
         return "tools"
     if "constraint" in subset:
@@ -242,6 +250,61 @@ def _generate(model, tokenizer, prompts: list[str], max_new: int, seq_len: int, 
     return texts
 
 
+def _generate_vision(model, tokenizer, prepared: list, max_new: int, device) -> list[str]:
+    """One image+prompt at a time through ``TeapotVLForCausalLM`` multimodal generate."""
+    from .formatting import IMAGE_ROW_KEY, IMAGE_TOKEN
+
+    was_training = model.training
+    model.eval()
+    if hasattr(model, "ensure_image_token"):
+        model.ensure_image_token(tokenizer)
+    texts: list[str] = []
+    with torch.no_grad():
+        for row, prompt, _answer in prepared:
+            image = row.get(IMAGE_ROW_KEY) or row.get("image")
+            if image is None or not hasattr(model, "generate_from_messages"):
+                # Fall back to text-only decode of the already-rendered prompt.
+                encoded = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
+                out = model.generate(
+                    input_ids=encoded["input_ids"].to(device),
+                    attention_mask=encoded["attention_mask"].to(device),
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    **generation_stop_ids(tokenizer),
+                )
+                prompt_len = encoded["input_ids"].shape[1]
+                texts.append(tokenizer.decode(out[0][prompt_len:], skip_special_tokens=True).strip())
+                continue
+            # Rebuild as HF multimodal messages so generate matches the public API.
+            user_text = prompt
+            # Prefer the human question when present.
+            question = str(row.get("question") or row.get("query") or "").strip()
+            if question:
+                user_text = question
+            elif IMAGE_TOKEN in prompt:
+                # Strip chat markup roughly; keep the side after the image token.
+                user_text = prompt.split(IMAGE_TOKEN)[-1].strip()
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": image},
+                        {"type": "text", "text": user_text},
+                    ],
+                }
+            ]
+            out = model.generate(
+                messages=messages,
+                tokenizer=tokenizer,
+                max_new_tokens=max_new,
+                do_sample=False,
+            )
+            texts.append(tokenizer.decode(out[0], skip_special_tokens=True).strip())
+    if was_training:
+        model.train()
+    return texts
+
+
 def _answer_loss(model, tokenizer, prompt: str, answer: str, seq_len: int, device) -> float | None:
     """Mean loss of one continuation. Used to rank multiple-choice options."""
     item = encode_pair(tokenizer, prompt, answer, seq_len)
@@ -322,11 +385,13 @@ def evaluate_source(
         pairs = row_pairs(src, row)
         if not pairs:
             continue
+        worked = src.preprocess_fn(row) if src.preprocess_fn else row
         # CoQA and multi-turn tool traces score every assistant turn. A single
         # pair, including APIGen, stays one example.
         selected = pairs if kind == "coqa" or (kind == "tools" and len(pairs) > 1) else [pairs[-1]]
         for prompt, answer in selected:
-            prepared.append((row, prompt, answer))
+            # Preprocessed row keeps vision images on IMAGE_ROW_KEY for generate.
+            prepared.append((worked, prompt, answer))
     if not prepared:
         return {"key": key, "kind": kind, "metrics": metrics, "samples": samples}
 
@@ -344,6 +409,10 @@ def evaluate_source(
         "constraints": 220,
         "synthqa": 160,
         "chat": 160,
+        "chartqa": 48,
+        "textvqa": 48,
+        "coco": 64,
+        "vqa": 48,
         "ifeval": 512,
         "mtbench": 384,
         "alpaca": 384,
@@ -355,7 +424,9 @@ def evaluate_source(
         "choice": 0,
     }.get(kind, 0)
     predictions = [""] * len(prepared)
-    if max_new > 0:
+    if max_new > 0 and kind in {"chartqa", "textvqa", "coco", "vqa"}:
+        predictions = _generate_vision(model, tokenizer, prepared, max_new, device)
+    elif max_new > 0:
         prompts = [prompt for _, prompt, _ in prepared]
         flat: list[str] = []
         for chunk in _batch_map(
@@ -711,6 +782,39 @@ def evaluate_source(
             metrics["example_pass"] = sum(example_scores) / len(example_scores)
             metrics["support"] = float(len(example_scores))
 
+    elif kind in {"chartqa", "textvqa", "coco", "vqa"}:
+        ems, f1s, contains = [], [], []
+        for (row, prompt, answer), prediction in zip(prepared, predictions):
+            golds = [answer] if answer and answer != NO_REFERENCE else []
+            if kind == "textvqa":
+                raw = row.get("answers") or row.get("answer") or []
+                if isinstance(raw, dict):
+                    raw = raw.get("text") or []
+                if isinstance(raw, str):
+                    raw = [raw]
+                golds = [str(item).strip() for item in raw if str(item).strip()] or golds
+            elif kind == "chartqa":
+                raw = row.get("label") or row.get("answer") or []
+                if isinstance(raw, str):
+                    raw = [raw]
+                golds = [str(item).strip() for item in raw if str(item).strip()] or golds
+            em, f1, contained = best_span_scores(prediction, golds or [answer])
+            ems.append(em)
+            f1s.append(f1)
+            contains.append(contained)
+            if len(samples) < 3:
+                samples.append({
+                    "task": kind,
+                    "user": str(row.get("question") or row.get("query") or prompt)[:240],
+                    "gold": (golds[0] if golds else answer)[:200],
+                    "prediction": prediction[:200],
+                })
+        if f1s:
+            metrics["vqa_em"] = sum(ems) / len(ems)
+            metrics["vqa_f1"] = sum(f1s) / len(f1s)
+            metrics["vqa_contains"] = sum(contains) / len(contains)
+            metrics["support"] = float(len(f1s))
+
     return {"key": key, "kind": kind, "metrics": metrics, "samples": samples}
 
 
@@ -732,6 +836,9 @@ def selection_score(flat_metrics: dict[str, float]) -> float | None:
         "answerable_abstain",
         "prompt_strict",
         "choice_accuracy",
+        "vqa_f1",
+        "vqa_em",
+        "vqa_contains",
     )
     values = []
     for key, value in flat_metrics.items():

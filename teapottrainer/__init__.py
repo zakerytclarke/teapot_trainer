@@ -34,6 +34,9 @@ from .datasets import (
     stack_edu,
     synthqa,
     teapot_chat,
+    chartqa,
+    textvqa,
+    coco_captions,
     ultrachat,
     when2call,
     winogrande,
@@ -45,6 +48,13 @@ from .modeling_teapot import (
     build_rag_config,
     build_smollm_config,
     pack_conversation,
+)
+from .modeling_teapot_vl import (
+    IMAGE_TOKEN,
+    TeapotVLConfig,
+    TeapotVLForCausalLM,
+    build_vl_config,
+    normalize_multimodal_messages,
 )
 from .rl_config import RlConfig
 from .rl.datasets import (
@@ -124,6 +134,12 @@ from .datasets import (
     SYNTHQA_ANSWERABLE,
     SYNTHQA_UNANSWERABLE,
     TEAPOT_CHAT,
+    CHARTQA,
+    CHARTQA_VAL,
+    TEXTVQA,
+    TEXTVQA_VAL,
+    COCO_CAPTIONS,
+    COCO_CAPTIONS_VAL,
     SQUAD_V2_ANSWERABLE,
     SQUAD_V2_UNANSWERABLE,
     SQUAD_V2_CONTRASTIVE,
@@ -155,7 +171,7 @@ from .datasets import (
     BFCL_IRRELEVANCE,
 )
 
-__version__ = "0.1.13"
+__version__ = "0.1.14"
 __all__ = [
     "CHAT_FORMATS",
     "chat_format_names",
@@ -165,8 +181,13 @@ __all__ = [
     "get_tool_format",
     "TeapotConfig",
     "TeapotForCausalLM",
+    "TeapotVLConfig",
+    "TeapotVLForCausalLM",
+    "IMAGE_TOKEN",
     "build_rag_config",
     "build_smollm_config",
+    "build_vl_config",
+    "normalize_multimodal_messages",
     "pack_conversation",
     "TeapotTrainer",
     "RlTrainer",
@@ -247,6 +268,12 @@ __all__ = [
     "SYNTHQA_ANSWERABLE",
     "SYNTHQA_UNANSWERABLE",
     "TEAPOT_CHAT",
+    "CHARTQA",
+    "CHARTQA_VAL",
+    "TEXTVQA",
+    "TEXTVQA_VAL",
+    "COCO_CAPTIONS",
+    "COCO_CAPTIONS_VAL",
     "SQUAD_V2_ANSWERABLE",
     "SQUAD_V2_UNANSWERABLE",
     "SQUAD_V2_CONTRASTIVE",
@@ -295,6 +322,9 @@ __all__ = [
     "hotpot",
     "synthqa",
     "teapot_chat",
+    "chartqa",
+    "textvqa",
+    "coco_captions",
     "arc_easy",
     "hellaswag",
     "piqa",

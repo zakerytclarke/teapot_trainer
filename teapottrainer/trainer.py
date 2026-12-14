@@ -361,14 +361,19 @@ class TeapotTrainer:
             model = self._build_model(vocab_size=max(len(tokenizer), int(rows)))
             missing, unexpected = model.load_state_dict(loaded.state_dict(), strict=False)
             tied = {"lm_head.weight"} if getattr(model.config, "tie_word_embeddings", False) else set()
-            bad_missing = [key for key in missing if key not in tied and not key.startswith("embedder.")]
+            grafted = ("embedder.", "vision.", "vision_projector.")
+            bad_missing = [
+                key
+                for key in missing
+                if key not in tied and not key.startswith(grafted)
+            ]
             if bad_missing or unexpected:
                 raise SystemExit(
                     "Checkpoint tensors do not match the custom model.\n"
                     f"  missing: {bad_missing}\n  unexpected: {list(unexpected)}"
                 )
-            kept = [key for key in missing if key.startswith("embedder.")]
-            print(f"Embedder stays as loaded ({len(kept)} tensors were not in the checkpoint).")
+            kept = [key for key in missing if key.startswith(grafted)]
+            print(f"Grafted modules stay as initialized ({len(kept)} tensors were not in the checkpoint).")
             del loaded
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -381,6 +386,9 @@ class TeapotTrainer:
             model.resize_token_embeddings(len(tokenizer))
         elif rows is not None and rows != len(tokenizer):
             print(f"Checkpoint embeddings have {rows} rows and the tokenizer has {len(tokenizer)}. Leaving the matrix as stored.")
+        if hasattr(model, "ensure_image_token"):
+            token_id = model.ensure_image_token(tokenizer)
+            print(f"Registered vision image token id={token_id}.")
         return model
 
     def _plateau_reached(self, tokens: int, metrics: dict) -> bool:
@@ -539,6 +547,10 @@ class TeapotTrainer:
         packed = []
         retrievals = []
         for sample in batch:
+            # Vision rows keep their image tokens; the text packer does not see pixels.
+            if sample.get("image") is not None:
+                packed.append(sample)
+                continue
             messages = sample.get("messages")
             answer = sample.get("answer")
             if not messages or not isinstance(answer, str) or not answer.strip():
@@ -563,6 +575,8 @@ class TeapotTrainer:
         ids, labels, mask, weights = [], [], [], []
         real_tokens = 0
         use_weights = False
+        images = []
+        has_image_flags = []
         for sample in batch:
             length = len(sample["input_ids"])
             pad = width - length
@@ -578,19 +592,39 @@ class TeapotTrainer:
                 use_weights = True
             weights.append([float(value) for value in sample_weights] + [0.0] * pad)
             real_tokens += length
+            image = sample.get("image")
+            has_image_flags.append(image is not None)
+            if image is not None:
+                images.append(image)
         input_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
         label_tensor = torch.tensor(labels, dtype=torch.long, device=self.device)
         kwargs = {"input_ids": input_ids}
         weight_tensor = None
-        if use_weights:
+        # Vision batches expand sequence length inside the model, so weighted
+        # CE on the unexpanded labels cannot be used. Prefer model-side loss.
+        if use_weights and not any(has_image_flags):
             weight_tensor = torch.tensor(weights, dtype=torch.float32, device=self.device)
         else:
             kwargs["labels"] = label_tensor
         if any(row.count(0) for row in mask):
             kwargs["attention_mask"] = torch.tensor(mask, dtype=torch.long, device=self.device)
+        if images:
+            kwargs["_teapot_images"] = images
+            kwargs["_teapot_has_image"] = has_image_flags
         return kwargs, label_tensor, weight_tensor, real_tokens
 
     def _language_loss(self, model, kwargs, label_tensor, weight_tensor, retrievals):
+        live = _unwrap(model)
+        images = kwargs.pop("_teapot_images", None)
+        has_flags = kwargs.pop("_teapot_has_image", None)
+        if images and hasattr(live, "prepare_images"):
+            kwargs["pixel_values"] = live.prepare_images(images)
+            kwargs["has_image"] = torch.tensor(has_flags, dtype=torch.bool, device=self.device)
+            if hasattr(live, "image_token_id"):
+                try:
+                    kwargs["image_token_id"] = live.image_token_id()
+                except RuntimeError:
+                    pass
         output = model(**kwargs)
         loss = (
             weighted_cross_entropy(output.logits, label_tensor, weight_tensor)
@@ -604,6 +638,8 @@ class TeapotTrainer:
 
     def _forward_backward(self, model, batch, tokenizer, phase_name: str):
         live = _unwrap(model)
+        if hasattr(live, "ensure_image_token"):
+            live.ensure_image_token(tokenizer)
         config = getattr(live, "config", None)
         # Deep copy so a hook can replace a field or edit a nested dict, and
         # both are undone after the batch. Assigning is the normal case.
