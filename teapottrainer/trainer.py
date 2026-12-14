@@ -359,7 +359,40 @@ class TeapotTrainer:
             print(f"Copying {type(loaded).__name__} weights into {custom_cls.__name__}.")
             rows = loaded.get_input_embeddings().weight.shape[0]
             model = self._build_model(vocab_size=max(len(tokenizer), int(rows)))
-            missing, unexpected = model.load_state_dict(loaded.state_dict(), strict=False)
+            # teapot1beta bundles a 384-d text embedder under embedder_name
+            # ``teapot_embedding``. A fresh TeapotVL build may construct a
+            # different default tower; reuse the checkpoint module so shapes match.
+            if hasattr(loaded, "embedder") and hasattr(model, "embedder"):
+                model.embedder = loaded.embedder
+                if getattr(loaded.config, "embedder_config", None) is not None:
+                    model.config.embedder_config = loaded.config.embedder_config
+                if getattr(loaded.config, "embedder_name", None):
+                    model.config.embedder_name = loaded.config.embedder_name
+                if getattr(loaded.config, "embedder_max_length", None) is not None:
+                    model.config.embedder_max_length = loaded.config.embedder_max_length
+                for pack_key in ("pack_top_k", "pack_context_length", "rag_retriever"):
+                    if hasattr(loaded.config, pack_key):
+                        setattr(model.config, pack_key, getattr(loaded.config, pack_key))
+            if hasattr(loaded, "rag_recency_bias"):
+                # Hub teapot checkpoints train a scalar recency slope; keep it.
+                model.rag_recency_bias = loaded.rag_recency_bias
+
+            # PyTorch still errors on size mismatches when strict=False, so only
+            # copy tensors whose names and shapes already exist on the target.
+            target = model.state_dict()
+            source = loaded.state_dict()
+            compatible = {
+                key: value
+                for key, value in source.items()
+                if key in target and tuple(target[key].shape) == tuple(value.shape)
+            }
+            skipped = sorted(set(source) - set(compatible))
+            if skipped:
+                print(
+                    f"Skipped {len(skipped)} checkpoint tensors with missing or "
+                    f"mismatched shapes (e.g. hub-only packer fields)."
+                )
+            missing, unexpected = model.load_state_dict(compatible, strict=False)
             tied = {"lm_head.weight"} if getattr(model.config, "tie_word_embeddings", False) else set()
             grafted = ("embedder.", "vision.", "vision_projector.")
             bad_missing = [
@@ -367,6 +400,7 @@ class TeapotTrainer:
                 for key in missing
                 if key not in tied and not key.startswith(grafted)
             ]
+            # Compatible subset should not introduce unexpected keys.
             if bad_missing or unexpected:
                 raise SystemExit(
                     "Checkpoint tensors do not match the custom model.\n"
