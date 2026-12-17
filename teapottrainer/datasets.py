@@ -499,15 +499,24 @@ TEXTVQA = DatasetSourceConfig(
     chat_template_fn=format_textvqa,
 )
 TEXTVQA_VAL = TEXTVQA.model_copy(update={"split": "validation"})
+# HuggingFaceM4/COCO ships a legacy dataset script (COCO.py). Newer `datasets`
+# releases refuse scripts, so use the parquet Multimodal-Fatima mirrors instead.
 COCO_CAPTIONS = DatasetSourceConfig(
-    name="HuggingFaceM4/COCO",
-    subset="2014_captions",
+    name="Multimodal-Fatima/COCO_captions_train",
     split="train",
     is_sft=True,
+    metric="coco",
     preprocess_fn=attach_image,
     chat_template_fn=format_coco_caption,
 )
-COCO_CAPTIONS_VAL = COCO_CAPTIONS.model_copy(update={"split": "validation"})
+COCO_CAPTIONS_VAL = DatasetSourceConfig(
+    name="Multimodal-Fatima/COCO_captions_validation",
+    split="validation",
+    is_sft=True,
+    metric="coco",
+    preprocess_fn=attach_image,
+    chat_template_fn=format_coco_caption,
+)
 
 # Chat benchmarks. They are not part of the running mix. The published files
 # use a train split; these presets say test or eval so the train-split holdout

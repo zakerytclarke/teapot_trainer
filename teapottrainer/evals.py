@@ -798,6 +798,20 @@ def evaluate_source(
                 if isinstance(raw, str):
                     raw = [raw]
                 golds = [str(item).strip() for item in raw if str(item).strip()] or golds
+            elif kind == "coco":
+                raw = (
+                    row.get("sentences_raw")
+                    or row.get("captions")
+                    or row.get("sentences")
+                    or []
+                )
+                if isinstance(raw, dict):
+                    raw = raw.get("raw") or raw.get("text") or []
+                if isinstance(raw, str):
+                    raw = [raw]
+                if raw and isinstance(raw[0], dict):
+                    raw = [item.get("raw") or item.get("caption") or "" for item in raw]
+                golds = [str(item).strip() for item in raw if str(item).strip()] or golds
             em, f1, contained = best_span_scores(prediction, golds or [answer])
             ems.append(em)
             f1s.append(f1)

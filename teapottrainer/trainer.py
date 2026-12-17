@@ -846,16 +846,22 @@ class TeapotTrainer:
                     print(f" {key}  loss {loss:.4f}  ppl {math.exp(min(loss, 20)):.2f}")
                 continue
             print(f" scoring {key} ({kind}) on up to {self.eval_example_cap} examples...")
-            result = evaluate_source(
-                unwrapped,
-                tokenizer,
-                src,
-                device=self.device,
-                seq_len=self.m_cfg.seq_len,
-                max_examples=self.eval_example_cap,
-                seed=self.config.seed,
-                holdout_ratio=self.config.holdout_ratio,
-            )
+            try:
+                result = evaluate_source(
+                    unwrapped,
+                    tokenizer,
+                    src,
+                    device=self.device,
+                    seq_len=self.m_cfg.seq_len,
+                    max_examples=self.eval_example_cap,
+                    seed=self.config.seed,
+                    holdout_ratio=self.config.holdout_ratio,
+                )
+            except Exception as exc:
+                # One broken Hub source (legacy dataset scripts, missing split,
+                # etc.) should not abort the whole train/eval loop.
+                print(f"   SKIPPED {key}: {type(exc).__name__}: {exc}")
+                continue
             for name, value in result["metrics"].items():
                 flat[f"{key}/{name}"] = value
                 if not name.startswith("support"):

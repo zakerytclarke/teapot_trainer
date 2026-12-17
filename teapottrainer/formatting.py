@@ -686,7 +686,13 @@ def format_textvqa(row: dict) -> tuple[str, str] | None:
 
 
 def format_coco_caption(row: dict) -> tuple[str, str] | None:
-    caps = row.get("sentences") or row.get("annotations") or row.get("captions") or row.get("caption")
+    caps = (
+        row.get("sentences_raw")
+        or row.get("sentences")
+        or row.get("annotations")
+        or row.get("captions")
+        or row.get("caption")
+    )
     if isinstance(caps, dict):
         caps = caps.get("raw") or caps.get("text") or []
     if isinstance(caps, str):

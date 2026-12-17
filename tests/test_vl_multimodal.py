@@ -40,6 +40,11 @@ def test_format_coco_caption():
     )
     assert IMAGE_TOKEN in prompt
     assert "red bus" in answer
+    prompt2, answer2 = format_coco_caption(
+        {"sentences_raw": ["A cat on a sofa.", "A feline sitting indoors."]}
+    )
+    assert IMAGE_TOKEN in prompt2
+    assert "cat" in answer2.lower()
 
 
 def test_normalize_multimodal_hf_content_list():
