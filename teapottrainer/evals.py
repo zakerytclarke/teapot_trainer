@@ -160,6 +160,9 @@ def load_task_rows(
     if kind == "synthqa":
         groups = defaultdict(list)
         for row in rows:
+            # JSON rows are out of train and eval. Headline scores stay no-json.
+            if str(row.get("type") or "").strip().lower() == "json":
+                continue
             groups[str(row.get("type") or "qa")].append(row)
         picked = _stratified(groups, n, rng)
         _ROW_CACHE[key] = picked
@@ -483,10 +486,12 @@ def evaluate_source(
     elif kind == "synthqa":
         answerable_f1, answerable_contains, answerable_abstain = [], [], []
         unanswerable_abstain = []
+        type_f1: dict[str, list[float]] = {}
         for (row, prompt, answer), prediction in zip(prepared, predictions):
             # Headline SynthQA scores skip json rows (train mix is no-json too).
             if str(row.get("type") or "").strip().lower() == "json":
                 continue
+            row_type = str(row.get("type") or "qa").strip().lower() or "qa"
             unanswerable = row.get("type") == "unanswerable" or is_abstention(answer)
             abstained = is_abstention(prediction)
             if unanswerable:
@@ -497,6 +502,7 @@ def evaluate_source(
                 answerable_f1.append(f1)
                 answerable_contains.append(contained)
                 answerable_abstain.append(1.0 if abstained else 0.0)
+                type_f1.setdefault(row_type, []).append(f1)
                 gold = answer
             if len(samples) < 3:
                 samples.append({
@@ -512,6 +518,9 @@ def evaluate_source(
             # Alias: false refusal == abstaining when the gold is answerable.
             metrics["false_refusal"] = metrics["answerable_abstain"]
             metrics["support_answerable"] = float(len(answerable_f1))
+        for row_type, values in sorted(type_f1.items()):
+            metrics[f"f1_{row_type}"] = sum(values) / len(values)
+            metrics[f"support_{row_type}"] = float(len(values))
         if unanswerable_abstain:
             metrics["unanswerable_abstain"] = sum(unanswerable_abstain) / len(unanswerable_abstain)
             metrics["support_unanswerable"] = float(len(unanswerable_abstain))
