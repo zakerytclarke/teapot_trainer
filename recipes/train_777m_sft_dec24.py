@@ -1,0 +1,652 @@
+"""Dedicated 777M SFT from the finished pretrain_end checkpoint.
+
+Starts from the 28.7B base, not the short pretrain_sft probe. Architecture and
+frozen MiniLM stay as saved. r=1 only. New run directory; pretrain checkpoints
+are read-only.
+
+Mix is in-context QnA (full sentences) plus assistant chat, with a thin
+rewrite/reformat slice. Calculator and search are a small slice only. Tools
+are not the bulk of this run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+
+# Repo root on sys.path when launched as a script.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from teapottrainer import (  # noqa: E402
+    CheckpointRule,
+    DatasetSourceConfig,
+    DatasetSpec,
+    HERMES_FUNCTION_CALLING,
+    HOTPOT_CONTRASTIVE,
+    ModelConfig,
+    SMOLTALK_REWRITE,
+    SMOLTALK_SUMMARIZE,
+    SQUAD_V2_ANSWERABLE,
+    SQUAD_V2_CONTRASTIVE,
+    SQUAD_V2_UNANSWERABLE,
+    SYNTHQA_ANSWERABLE,
+    SYNTHQA_CONTRASTIVE,
+    SYNTHQA_UNANSWERABLE,
+    TeapotForCausalLM,
+    TeapotTrainer,
+    TrainingConfig,
+    TrainingPhase,
+    drop,
+    fineweb_edu,
+    gsm8k,
+    hotpot,
+    smoltalk_apigen_aliased,
+    squad_v2,
+    synthqa,
+    teapot_chat,
+    ultrachat,
+)
+from teapottrainer.formatting import (  # noqa: E402
+    ABSTAIN_TEXT,
+    _as_text,
+    _hotpot_context,
+    _synthqa_boolean_polarity,
+    _synthqa_is_json,
+    contrastive_question,
+    format_gsm8k,
+    format_hermes,
+    format_squad_answerable,
+    format_squad_unanswerable,
+    format_synthqa_answerable,
+    format_synthqa_unanswerable,
+    render_prompt,
+)
+from train import (  # noqa: E402
+    EMBEDDER_NAME,
+    LIVE_OUTPUT_DIR,
+    build_777m_rag_config,
+    freeze_embedder_777m,
+    set_reasoning_effort_777m_r1,
+)
+
+INIT_FROM = os.path.join(LIVE_OUTPUT_DIR, "checkpoints", "pretrain_end")
+OUTPUT_DIR = "./runs/teapot-777m-sft-dec24"
+TOKEN_BUDGET = 240_000_000
+EVAL_EVERY = 50_000_000
+PEAK_LR = 1.5e-4
+
+SENTENCE_SYSTEM = (
+    "Answer the question using only the context. "
+    "Reply in a short useful sentence. "
+    f"If the context does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
+)
+
+# Target shares of QnA rows. Keyed, so a row keeps its format across epochs.
+EXPLORE_REWRITE = DatasetSourceConfig(
+    name="Wanfq/Explore_Instruct_Rewriting_32k",
+    split="train",
+    is_sft=True,
+    chat_template_fn=lambda row: format_explore_rewrite(row),
+)
+
+SMOLTALK_REWRITE_TEST = SMOLTALK_REWRITE.model_copy(update={"split": "test"})
+SMOLTALK_SUMMARIZE_TEST = SMOLTALK_SUMMARIZE.model_copy(update={"split": "test"})
+
+
+def _digest(text: str) -> int:
+    return hashlib.sha256(text.encode()).digest()[0]
+
+
+def context_format(key: str) -> str:
+    slot = _digest(key) % 100
+    if slot < 40:
+        return "tool"
+    if slot < 65:
+        return "separate"
+    return "inline"
+
+
+def sentence_gold(answer: str) -> str:
+    text = (answer or "").strip()
+    if not text:
+        return ABSTAIN_TEXT
+    if text == ABSTAIN_TEXT:
+        return text
+    lowered = text.lower().rstrip(".")
+    if lowered in {"yes", "no", "true", "false"}:
+        return text
+    if text[-1] in ".!?":
+        return text
+    return f"The answer is {text}."
+
+
+def _chunks(context: str, limit: int = 900) -> list[str]:
+    parts = [part.strip() for part in (context or "").split("\n\n") if part.strip()]
+    if not parts:
+        text = (context or "").strip()
+        return [text] if text else []
+    merged: list[str] = []
+    buf = ""
+    for part in parts:
+        if buf and len(buf) + 2 + len(part) > limit:
+            merged.append(buf)
+            buf = part
+        else:
+            buf = part if not buf else f"{buf}\n\n{part}"
+    if buf:
+        merged.append(buf)
+    return merged
+
+
+def qna_prompt(context: str, question: str, system: str, key: str) -> str:
+    fmt = context_format(key)
+    if fmt == "tool":
+        messages = [{"role": "system", "content": system}]
+        for chunk in _chunks(context):
+            messages.append({"role": "tool", "content": chunk})
+        messages.append({"role": "user", "content": question})
+        return render_prompt(messages)
+    if fmt == "separate":
+        return render_prompt(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": context},
+                {"role": "user", "content": question},
+            ]
+        )
+    user = f"Context:\n{context}\n\nQuestion: {question}"
+    return render_prompt(
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+    )
+
+
+# SynthQA train booleans are 242 true / 141 false. Keep every false row and
+# hash-downsample true rows to the same count.
+_SYNTHQA_TRUE = 242
+_SYNTHQA_FALSE = 141
+
+
+def _keep_synthqa_boolean(row: dict, answer: str) -> bool:
+    polarity = _synthqa_boolean_polarity(answer)
+    if polarity is None:
+        return True
+    if polarity == "false":
+        return True
+    digest = int(
+        hashlib.sha256(
+            f"{row.get('question') or ''}\n{row.get('context') or ''}".encode()
+        ).hexdigest()[:8],
+        16,
+    )
+    return (digest % _SYNTHQA_TRUE) < _SYNTHQA_FALSE
+
+
+def _hotpot_yes_no(answer: str) -> str | None:
+    lowered = (answer or "").strip().lower()
+    if lowered in {"yes", "true"}:
+        return "true"
+    if lowered in {"no", "false"}:
+        return "false"
+    return None
+
+
+def _keep_hotpot_boolean(row: dict, answer: str) -> bool:
+    polarity = _hotpot_yes_no(answer)
+    if polarity is None:
+        return True
+    digest = hashlib.sha256(
+        f"{row.get('question') or ''}\n{row.get('answer') or ''}".encode()
+    ).digest()[0]
+    want_true = digest % 2 == 0
+    return (polarity == "true") == want_true
+
+
+def format_squad_sentence(row: dict) -> tuple[str, str] | None:
+    base = format_squad_answerable(row) or format_squad_unanswerable(row)
+    if base is None:
+        # Unanswerable and answerable helpers split the same rows; fall through.
+        texts = (row.get("answers") or {}).get("text") or []
+        answer = texts[0].strip() if texts else ABSTAIN_TEXT
+    else:
+        answer = base[1]
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    if not context or not question:
+        return None
+    gold = ABSTAIN_TEXT if answer == ABSTAIN_TEXT or not answer else sentence_gold(answer)
+    key = f"squad\n{question}\n{context[:240]}"
+    return qna_prompt(context, question, SENTENCE_SYSTEM, key), gold
+
+
+def format_squad_answerable_sentence(row: dict) -> tuple[str, str] | None:
+    if format_squad_answerable(row) is None:
+        return None
+    return format_squad_sentence(row)
+
+
+def format_squad_unanswerable_sentence(row: dict) -> tuple[str, str] | None:
+    if format_squad_unanswerable(row) is None:
+        return None
+    return format_squad_sentence(row)
+
+
+def format_squad_contrastive_sentence(row: dict) -> tuple[str, str] | None:
+    context = str(row.get("context") or "").strip()
+    texts = (row.get("answers") or {}).get("text") or []
+    answer = next((str(text).strip() for text in texts if str(text).strip()), "")
+    asked = contrastive_question(context, answer)
+    if not context or not asked:
+        return None
+    key = f"squad-c\n{asked}\n{context[:240]}"
+    return qna_prompt(context, asked, SENTENCE_SYSTEM, key), ABSTAIN_TEXT
+
+
+def format_hotpot_sentence(row: dict, *, balance: bool = True) -> tuple[str, str] | None:
+    context = _hotpot_context(row)
+    question = str(row.get("question") or "").strip()
+    answer = str(row.get("answer") or "").strip()
+    if not context or not question or not answer:
+        return None
+    if balance and not _keep_hotpot_boolean(row, answer):
+        return None
+    key = f"hotpot\n{question}\n{context[:240]}"
+    return qna_prompt(context, question, SENTENCE_SYSTEM, key), sentence_gold(answer)
+
+
+def format_hotpot_sentence_eval(row: dict) -> tuple[str, str] | None:
+    return format_hotpot_sentence(row, balance=False)
+
+
+def format_hotpot_contrastive_sentence(row: dict) -> tuple[str, str] | None:
+    context = _hotpot_context(row)
+    asked = contrastive_question(context, str(row.get("answer") or ""))
+    if not context or not asked:
+        return None
+    key = f"hotpot-c\n{asked}\n{context[:240]}"
+    return qna_prompt(context, asked, SENTENCE_SYSTEM, key), ABSTAIN_TEXT
+
+
+def format_drop_sentence(row: dict) -> tuple[str, str] | None:
+    spans = [_as_text(span) for span in ((row.get("answers_spans") or {}).get("spans") or [])]
+    spans = [span for span in spans if span]
+    passage = _as_text(row.get("passage"))
+    question = _as_text(row.get("question"))
+    if not spans or not passage or not question:
+        return None
+    key = f"drop\n{question}\n{passage[:240]}"
+    return qna_prompt(passage, question, SENTENCE_SYSTEM, key), sentence_gold(spans[0])
+
+
+def format_synthqa_sentence(row: dict, *, balance: bool = True) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
+    context = _as_text(row.get("context"))
+    question = _as_text(row.get("question"))
+    if not context or not question:
+        return None
+    answer = _as_text(row.get("answer"))
+    if row.get("type") == "unanswerable" or not answer:
+        answer = ABSTAIN_TEXT
+    elif (
+        balance
+        and str(row.get("type") or "").strip().lower() == "boolean"
+        and not _keep_synthqa_boolean(row, answer)
+    ):
+        return None
+    gold = ABSTAIN_TEXT if answer == ABSTAIN_TEXT else sentence_gold(answer)
+    key = f"synthqa\n{question}\n{context[:240]}"
+    return qna_prompt(context, question, SENTENCE_SYSTEM, key), gold
+
+
+def format_synthqa_sentence_eval(row: dict) -> tuple[str, str] | None:
+    return format_synthqa_sentence(row, balance=False)
+
+
+def format_synthqa_answerable_sentence(row: dict) -> tuple[str, str] | None:
+    if format_synthqa_answerable(row) is None:
+        return None
+    return format_synthqa_sentence(row)
+
+
+def format_synthqa_unanswerable_sentence(row: dict) -> tuple[str, str] | None:
+    if format_synthqa_unanswerable(row) is None:
+        return None
+    return format_synthqa_sentence(row)
+
+
+def format_synthqa_contrastive_sentence(row: dict) -> tuple[str, str] | None:
+    if _synthqa_is_json(row):
+        return None
+    if row.get("type") == "unanswerable" or not _as_text(row.get("answer")):
+        return None
+    context = _as_text(row.get("context"))
+    asked = contrastive_question(context, _as_text(row.get("answer")))
+    if not context or not asked:
+        return None
+    key = f"synthqa-c\n{asked}\n{context[:240]}"
+    return qna_prompt(context, asked, SENTENCE_SYSTEM, key), ABSTAIN_TEXT
+
+
+def format_teapot_chat_formats(row: dict) -> tuple[str, str] | None:
+    system = _as_text(row.get("system_prompt")) or (
+        'You are Teapot. If a user asks who you are, reply "I am Teapot".'
+    )
+    query = _as_text(row.get("query"))
+    response = _as_text(row.get("response"))
+    if not query or not response:
+        return None
+    context = _as_text(row.get("context"))
+    if not context:
+        prompt = render_prompt(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": query},
+            ]
+        )
+        return prompt, response
+    key = f"teapot\n{query}\n{context[:240]}"
+    return qna_prompt(context, query, system, key), response
+
+
+def _user_turn_rewrite(instruction: str, text: str, output: str) -> tuple[str, str] | None:
+    instruction = (instruction or "").strip()
+    text = (text or "").strip()
+    output = (output or "").strip()
+    if not instruction or not text or not output:
+        return None
+    user = f"{instruction}\n\n{text}"
+    prompt = render_prompt(
+        [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": user},
+        ]
+    )
+    return prompt, output
+
+
+def format_smol_rewrite_user(row: dict) -> tuple[str, str] | None:
+    messages = row.get("messages") or []
+    system = user = answer = ""
+    for message in messages:
+        role = str(message.get("role") or "")
+        content = _as_text(message.get("content"))
+        if role == "system" and content and not system:
+            system = content
+        elif role == "user" and content and not user:
+            user = content
+        elif role == "assistant" and content and not answer:
+            answer = content
+    return _user_turn_rewrite(system or "Rewrite the following text.", user, answer)
+
+
+def format_smol_summarize_user(row: dict) -> tuple[str, str] | None:
+    return format_smol_rewrite_user(row)
+
+
+def format_explore_rewrite(row: dict) -> tuple[str, str] | None:
+    return _user_turn_rewrite(
+        _as_text(row.get("instruction")),
+        _as_text(row.get("input")),
+        _as_text(row.get("output")),
+    )
+
+
+def build_mix() -> list[DatasetSpec]:
+    """240M dedicated mix. Abstain targets stay under 25% of QnA tokens."""
+    mix = [
+        DatasetSpec(source=ultrachat.train, target_tokens=75_000_000),
+        DatasetSpec(
+            source=SQUAD_V2_ANSWERABLE.formatted(format_squad_answerable_sentence),
+            target_tokens=36_000_000,
+        ),
+        DatasetSpec(
+            source=SQUAD_V2_UNANSWERABLE.formatted(format_squad_unanswerable_sentence),
+            target_tokens=6_000_000,
+        ),
+        DatasetSpec(
+            source=SQUAD_V2_CONTRASTIVE.formatted(format_squad_contrastive_sentence),
+            target_tokens=4_000_000,
+        ),
+        DatasetSpec(
+            source=hotpot.train.formatted(format_hotpot_sentence),
+            target_tokens=20_000_000,
+        ),
+        DatasetSpec(
+            source=HOTPOT_CONTRASTIVE.formatted(format_hotpot_contrastive_sentence),
+            target_tokens=3_000_000,
+        ),
+        DatasetSpec(
+            source=drop.train.formatted(format_drop_sentence),
+            target_tokens=16_000_000,
+        ),
+        DatasetSpec(
+            source=SYNTHQA_ANSWERABLE.formatted(format_synthqa_answerable_sentence),
+            target_tokens=18_000_000,
+        ),
+        DatasetSpec(
+            source=SYNTHQA_UNANSWERABLE.formatted(format_synthqa_unanswerable_sentence),
+            target_tokens=2_500_000,
+        ),
+        DatasetSpec(
+            source=SYNTHQA_CONTRASTIVE.formatted(format_synthqa_contrastive_sentence),
+            target_tokens=2_000_000,
+        ),
+        DatasetSpec(
+            source=teapot_chat.train.formatted(format_teapot_chat_formats),
+            target_tokens=10_000_000,
+        ),
+        DatasetSpec(
+            source=SMOLTALK_REWRITE.formatted(format_smol_rewrite_user),
+            target_tokens=10_000_000,
+        ),
+        DatasetSpec(
+            source=SMOLTALK_SUMMARIZE.formatted(format_smol_summarize_user),
+            target_tokens=8_000_000,
+        ),
+        DatasetSpec(source=EXPLORE_REWRITE, target_tokens=8_000_000),
+        DatasetSpec(source=fineweb_edu.train, target_tokens=12_000_000),
+        DatasetSpec(source=gsm8k.train.formatted(format_gsm8k), target_tokens=4_000_000),
+        DatasetSpec(source=HERMES_FUNCTION_CALLING.formatted(format_hermes), target_tokens=3_000_000),
+        DatasetSpec(
+            source=smoltalk_apigen_aliased.train,
+            target_tokens=2_500_000,
+        ),
+    ]
+    total = sum(spec.target_tokens for spec in mix)
+    if total != TOKEN_BUDGET:
+        raise SystemExit(f"mix tokens {total} != budget {TOKEN_BUDGET}")
+    qna = (
+        36_000_000
+        + 6_000_000
+        + 4_000_000
+        + 20_000_000
+        + 3_000_000
+        + 16_000_000
+        + 18_000_000
+        + 2_500_000
+        + 2_000_000
+        + 10_000_000
+    )
+    abstain = 6_000_000 + 4_000_000 + 3_000_000 + 2_500_000 + 2_000_000
+    share = abstain / qna
+    if share > 0.25:
+        raise SystemExit(f"abstain share {share:.3f} exceeds 25% of QnA")
+    print(f"QnA tokens {qna:,}; abstain {abstain:,} ({share:.1%} of QnA).")
+    return mix
+
+
+def build_eval() -> list[DatasetSpec]:
+    return [
+        DatasetSpec(source=fineweb_edu.train, target_tokens=1_000_000),
+        DatasetSpec(source=squad_v2.validation.formatted(format_squad_sentence), target_tokens=200_000),
+        DatasetSpec(source=hotpot.validation.formatted(format_hotpot_sentence_eval), target_tokens=200_000),
+        DatasetSpec(source=synthqa.test.formatted(format_synthqa_sentence_eval), target_tokens=200_000),
+        DatasetSpec(source=drop.validation.formatted(format_drop_sentence), target_tokens=200_000),
+        DatasetSpec(source=teapot_chat.train.formatted(format_teapot_chat_formats), target_tokens=200_000),
+        DatasetSpec(source=ultrachat.test, target_tokens=200_000),
+        DatasetSpec(source=SMOLTALK_REWRITE_TEST.formatted(format_smol_rewrite_user), target_tokens=200_000),
+        DatasetSpec(source=SMOLTALK_SUMMARIZE_TEST.formatted(format_smol_summarize_user), target_tokens=200_000),
+        DatasetSpec(source=gsm8k.test.formatted(format_gsm8k), target_tokens=200_000),
+    ]
+
+
+def _metric(flat: dict, *needles: str) -> float | None:
+    for key, value in flat.items():
+        lowered = key.lower()
+        if all(needle in lowered for needle in needles):
+            return float(value)
+    return None
+
+
+class RollbackStop(SystemExit):
+    """Holdout F1/EM dropped or eval loss rose. Best checkpoint is already saved."""
+
+
+_PREV: dict[str, float] = {}
+
+
+def rollback_if_regressed(trainer, model, tokenizer, checkpoint_name, step) -> None:
+    path = os.path.join(trainer.output_dir, "metrics.jsonl")
+    if not os.path.isfile(path):
+        return
+    rows = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if not rows:
+        return
+    latest = rows[-1].get("metrics") or rows[-1]
+    # Ignore the untrained start eval. Compare trained checkpoints only.
+    trained = [
+        row
+        for row in rows
+        if "sft_start" not in str(row.get("phase") or row.get("checkpoint") or "")
+        and not str(row.get("phase") or "").endswith("_start")
+    ]
+    if len(trained) < 2:
+        _PREV.clear()
+        _PREV.update({k: float(v) for k, v in latest.items() if isinstance(v, (int, float))})
+        return
+    prev = trained[-2].get("metrics") or trained[-2]
+    checks = [
+        ("squad F1", _metric(prev, "squad", "answerable_f1"), _metric(latest, "squad", "answerable_f1"), "drop"),
+        ("squad EM", _metric(prev, "squad", "answerable_em"), _metric(latest, "squad", "answerable_em"), "drop"),
+        ("hotpot F1", _metric(prev, "hotpot", "/f1"), _metric(latest, "hotpot", "/f1"), "drop"),
+        ("synthqa F1", _metric(prev, "synthqa", "answerable_f1"), _metric(latest, "synthqa", "answerable_f1"), "drop"),
+        ("drop F1", _metric(prev, "drop", "/f1"), _metric(latest, "drop", "/f1"), "drop"),
+        ("mean eval loss", prev.get("loss"), latest.get("loss"), "rise"),
+    ]
+    reasons = []
+    for name, before, after, kind in checks:
+        if before is None or after is None:
+            continue
+        if kind == "drop" and after < before:
+            reasons.append(f"{name} {before:.4f} -> {after:.4f}")
+        if kind == "rise" and after > before:
+            reasons.append(f"{name} {before:.4f} -> {after:.4f}")
+    if not reasons:
+        print(f"Holdout check passed at {checkpoint_name}.")
+        return
+    best = os.path.join(trainer.output_dir, "checkpoints", "best")
+    print("ROLLBACK STOP: " + "; ".join(reasons))
+    print(f"Keeping best checkpoint at {best}")
+    raise RollbackStop(2)
+
+
+def build_config() -> TrainingConfig:
+    mix = build_mix()
+    hooks = [set_reasoning_effort_777m_r1, freeze_embedder_777m]
+    phase = TrainingPhase(
+        name="sft",
+        token_budget=TOKEN_BUDGET,
+        datasets=mix,
+        eval_datasets=build_eval(),
+        lr=PEAK_LR,
+        compile=False,
+        checkpoint=CheckpointRule(every_tokens=EVAL_EVERY, every_percent=100.0),
+        before_batch=hooks,
+        on_checkpoint=[rollback_if_regressed],
+        task_eval=True,
+        eval_during=True,
+        save=True,
+        reset_step=True,
+    )
+    config = TrainingConfig(
+        model=ModelConfig(
+            model_type="custom",
+            hidden_size=1536,
+            num_hidden_layers=25,
+            num_attention_heads=12,
+            num_key_value_heads=3,
+            intermediate_size=4608,
+            max_position_embeddings=2048,
+            custom_config_cls=build_777m_rag_config,
+            custom_model_cls=TeapotForCausalLM,
+        ),
+        phases=[phase],
+        tokenizer="HuggingFaceTB/SmolLM2-135M",
+        chat_format="smollm",
+        init_from=INIT_FROM,
+        batch_size=4,
+        grad_accum=32,
+        weight_decay=0.1,
+        sft_lr=PEAK_LR,
+        sft_datasets=mix,
+        output_dir=OUTPUT_DIR,
+    )
+    config.sft_datasets = list(mix)
+    config.sft_lr = PEAK_LR
+    config.output_dir = OUTPUT_DIR
+    config.init_from = INIT_FROM
+    return config
+
+
+def main():
+    if not os.path.isfile(os.path.join(INIT_FROM, "config.json")):
+        raise SystemExit(f"start checkpoint missing: {INIT_FROM}")
+    if "pretrain_sft" in os.path.abspath(INIT_FROM):
+        raise SystemExit("refusing to start from pretrain_sft")
+    if os.path.abspath(OUTPUT_DIR).startswith(os.path.abspath(LIVE_OUTPUT_DIR)):
+        raise SystemExit("run directory must stay outside the pretrain run")
+    print(
+        f"777M dedicated SFT from {INIT_FROM}. r=1. MiniLM frozen. "
+        f"{TOKEN_BUDGET // 1_000_000}M tokens, eval every {EVAL_EVERY // 1_000_000}M. "
+        f"Output {OUTPUT_DIR}."
+    )
+    for name, tokens in (
+        ("ultrachat", 75),
+        ("squad ans/unans/contrast", 46),
+        ("hotpot + contrast", 23),
+        ("drop", 16),
+        ("synthqa ans/unans/contrast", 22.5),
+        ("teapot-chat", 10),
+        ("rewrite/summarize/explore", 26),
+        ("fineweb replay", 12),
+        ("calculator+search tools", 9.5),
+    ):
+        print(f"  {name}: {tokens}M")
+    config = build_config()
+    trainer = TeapotTrainer(config=config)
+    trainer.eval_example_cap = 200
+    trainer.lm_eval_batches = 64
+    trainer.resume_every_tokens = 25_000_000
+    resume_dir = os.path.join(OUTPUT_DIR, "checkpoints", "resume", "trainer_state.json")
+    fresh = not os.path.isfile(resume_dir)
+    if fresh:
+        trainer.train(fresh=True, init_from=INIT_FROM)
+    else:
+        print(f"Resuming dedicated SFT from {resume_dir}")
+        trainer.train(fresh=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -60,7 +60,9 @@ def render_prompt(messages: list[dict]) -> str:
     for message in messages:
         role = str(message.get("role") or "").lower()
         content = message.get("content")
-        if role not in {"system", "user", "assistant"} or not isinstance(content, str):
+        # ``tool`` carries retrieved context for in-context QnA. The smollm
+        # template writes any role, including tool, as its own turn.
+        if role not in {"system", "user", "assistant", "tool"} or not isinstance(content, str):
             continue
         content = content.strip()
         if content:
