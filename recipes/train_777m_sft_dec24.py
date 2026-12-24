@@ -4,9 +4,9 @@ Starts from the 28.7B base, not the short pretrain_sft probe. Architecture and
 frozen MiniLM stay as saved. r=1 only. New run directory; pretrain checkpoints
 are read-only.
 
-Mix is in-context QnA (full sentences) plus assistant chat, with a thin
-rewrite/reformat slice. Calculator and search are a small slice only. Tools
-are not the bulk of this run.
+The target skill is an in-context general assistant: answer from provided
+context or from a tool result, rewrite and reformat, and handle ordinary
+assistant turns. Closed-book memorization is not a training source.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from teapottrainer import (  # noqa: E402
     gsm8k,
     hotpot,
     smoltalk_apigen_aliased,
+    smoltalk_openhermes,
     squad_v2,
     synthqa,
     teapot_chat,
@@ -52,10 +53,12 @@ from teapottrainer import (  # noqa: E402
 )
 from teapottrainer.formatting import (  # noqa: E402
     ABSTAIN_TEXT,
+    DECISION_RULES,
     _as_text,
     _hotpot_context,
     _synthqa_boolean_polarity,
     _synthqa_is_json,
+    _tool_call_text,
     contrastive_question,
     format_gsm8k,
     format_hermes,
@@ -75,7 +78,7 @@ from train import (  # noqa: E402
 
 INIT_FROM = os.path.join(LIVE_OUTPUT_DIR, "checkpoints", "pretrain_end")
 OUTPUT_DIR = "./runs/teapot-777m-sft-dec24"
-TOKEN_BUDGET = 240_000_000
+TOKEN_BUDGET = 270_000_000
 EVAL_EVERY = 50_000_000
 PEAK_LR = 1.5e-4
 
@@ -390,6 +393,86 @@ def format_smol_summarize_user(row: dict) -> tuple[str, str] | None:
     return format_smol_rewrite_user(row)
 
 
+_SEARCH_TOOLS = json.dumps(
+    [
+        {
+            "name": "web_search",
+            "description": "Search for passages relevant to the query.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        }
+    ],
+    ensure_ascii=False,
+)
+SEARCH_SYSTEM = (
+    f"{DECISION_RULES}\n\n"
+    f"You have access to the following tools:\n<tools>{_SEARCH_TOOLS}</tools>\n"
+    "Call web_search before answering a factual question. "
+    "After the tool result, reply in a short useful sentence using only that result. "
+    f"If the result does not contain the answer, reply exactly: {ABSTAIN_TEXT}"
+)
+
+
+def search_tool_pairs(question: str, context: str, gold: str) -> list[tuple[str, str]] | None:
+    """Two turns: call web_search, then answer from the returned tool passage.
+
+    The passage is an existing local context. This does not fetch new web data.
+    """
+    question = (question or "").strip()
+    context = (context or "").strip()
+    gold = (gold or "").strip()
+    if not question or not context or not gold:
+        return None
+    call = _tool_call_text([{"name": "web_search", "arguments": {"query": question}}])
+    first = render_prompt(
+        [
+            {"role": "system", "content": SEARCH_SYSTEM},
+            {"role": "user", "content": question},
+        ]
+    )
+    second = render_prompt(
+        [
+            {"role": "system", "content": SEARCH_SYSTEM},
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": call},
+            {"role": "tool", "content": context},
+        ]
+    )
+    if not first or not second:
+        return None
+    return [(first, call), (second, gold)]
+
+
+def format_squad_search(row: dict) -> list[tuple[str, str]] | None:
+    context = str(row.get("context") or "").strip()
+    question = str(row.get("question") or "").strip()
+    texts = (row.get("answers") or {}).get("text") or []
+    answer = next((str(text).strip() for text in texts if str(text).strip()), "")
+    gold = sentence_gold(answer) if answer else ABSTAIN_TEXT
+    return search_tool_pairs(question, context, gold)
+
+
+def format_hotpot_search(row: dict) -> list[tuple[str, str]] | None:
+    context = _hotpot_context(row)
+    question = str(row.get("question") or "").strip()
+    answer = str(row.get("answer") or "").strip()
+    if not answer:
+        return None
+    return search_tool_pairs(question, context, sentence_gold(answer))
+
+
+def format_synthqa_search(row: dict) -> list[tuple[str, str]] | None:
+    pair = format_synthqa_sentence(row, balance=True)
+    if pair is None:
+        return None
+    context = _as_text(row.get("context"))
+    question = _as_text(row.get("question"))
+    return search_tool_pairs(question, context, pair[1])
+
+
 def format_explore_rewrite(row: dict) -> tuple[str, str] | None:
     return _user_turn_rewrite(
         _as_text(row.get("instruction")),
@@ -399,12 +482,13 @@ def format_explore_rewrite(row: dict) -> tuple[str, str] | None:
 
 
 def build_mix() -> list[DatasetSpec]:
-    """240M dedicated mix. Abstain targets stay under 25% of QnA tokens."""
+    """270M mix. Abstain stays under 25% of in-context QnA tokens."""
     mix = [
-        DatasetSpec(source=ultrachat.train, target_tokens=75_000_000),
+        DatasetSpec(source=ultrachat.train, target_tokens=54_000_000),
+        DatasetSpec(source=smoltalk_openhermes.train, target_tokens=12_000_000),
         DatasetSpec(
             source=SQUAD_V2_ANSWERABLE.formatted(format_squad_answerable_sentence),
-            target_tokens=36_000_000,
+            target_tokens=40_000_000,
         ),
         DatasetSpec(
             source=SQUAD_V2_UNANSWERABLE.formatted(format_squad_unanswerable_sentence),
@@ -416,7 +500,7 @@ def build_mix() -> list[DatasetSpec]:
         ),
         DatasetSpec(
             source=hotpot.train.formatted(format_hotpot_sentence),
-            target_tokens=20_000_000,
+            target_tokens=22_000_000,
         ),
         DatasetSpec(
             source=HOTPOT_CONTRASTIVE.formatted(format_hotpot_contrastive_sentence),
@@ -424,15 +508,15 @@ def build_mix() -> list[DatasetSpec]:
         ),
         DatasetSpec(
             source=drop.train.formatted(format_drop_sentence),
-            target_tokens=16_000_000,
-        ),
-        DatasetSpec(
-            source=SYNTHQA_ANSWERABLE.formatted(format_synthqa_answerable_sentence),
             target_tokens=18_000_000,
         ),
         DatasetSpec(
+            source=SYNTHQA_ANSWERABLE.formatted(format_synthqa_answerable_sentence),
+            target_tokens=20_000_000,
+        ),
+        DatasetSpec(
             source=SYNTHQA_UNANSWERABLE.formatted(format_synthqa_unanswerable_sentence),
-            target_tokens=2_500_000,
+            target_tokens=3_000_000,
         ),
         DatasetSpec(
             source=SYNTHQA_CONTRASTIVE.formatted(format_synthqa_contrastive_sentence),
@@ -443,6 +527,18 @@ def build_mix() -> list[DatasetSpec]:
             target_tokens=10_000_000,
         ),
         DatasetSpec(
+            source=squad_v2.train.formatted(format_squad_search),
+            target_tokens=12_000_000,
+        ),
+        DatasetSpec(
+            source=hotpot.train.formatted(format_hotpot_search),
+            target_tokens=6_000_000,
+        ),
+        DatasetSpec(
+            source=synthqa.train.formatted(format_synthqa_search),
+            target_tokens=6_000_000,
+        ),
+        DatasetSpec(
             source=SMOLTALK_REWRITE.formatted(format_smol_rewrite_user),
             target_tokens=10_000_000,
         ),
@@ -451,34 +547,22 @@ def build_mix() -> list[DatasetSpec]:
             target_tokens=8_000_000,
         ),
         DatasetSpec(source=EXPLORE_REWRITE, target_tokens=8_000_000),
-        DatasetSpec(source=fineweb_edu.train, target_tokens=12_000_000),
-        DatasetSpec(source=gsm8k.train.formatted(format_gsm8k), target_tokens=4_000_000),
-        DatasetSpec(source=HERMES_FUNCTION_CALLING.formatted(format_hermes), target_tokens=3_000_000),
-        DatasetSpec(
-            source=smoltalk_apigen_aliased.train,
-            target_tokens=2_500_000,
-        ),
+        DatasetSpec(source=gsm8k.train.formatted(format_gsm8k), target_tokens=10_000_000),
+        DatasetSpec(source=HERMES_FUNCTION_CALLING.formatted(format_hermes), target_tokens=8_000_000),
+        DatasetSpec(source=smoltalk_apigen_aliased.train, target_tokens=8_000_000),
     ]
     total = sum(spec.target_tokens for spec in mix)
     if total != TOKEN_BUDGET:
         raise SystemExit(f"mix tokens {total} != budget {TOKEN_BUDGET}")
-    qna = (
-        36_000_000
-        + 6_000_000
-        + 4_000_000
-        + 20_000_000
-        + 3_000_000
-        + 16_000_000
-        + 18_000_000
-        + 2_500_000
-        + 2_000_000
-        + 10_000_000
-    )
-    abstain = 6_000_000 + 4_000_000 + 3_000_000 + 2_500_000 + 2_000_000
+    qna = 40 + 6 + 4 + 22 + 3 + 18 + 20 + 3 + 2 + 10
+    abstain = 6 + 4 + 3 + 3 + 2
     share = abstain / qna
     if share > 0.25:
         raise SystemExit(f"abstain share {share:.3f} exceeds 25% of QnA")
-    print(f"QnA tokens {qna:,}; abstain {abstain:,} ({share:.1%} of QnA).")
+    print(
+        f"QnA tokens {qna}M; abstain {abstain}M ({share:.1%} of QnA). "
+        "Search-tool rows answer from the returned passage, not from memory."
+    )
     return mix
 
 
@@ -494,6 +578,8 @@ def build_eval() -> list[DatasetSpec]:
         DatasetSpec(source=SMOLTALK_REWRITE_TEST.formatted(format_smol_rewrite_user), target_tokens=200_000),
         DatasetSpec(source=SMOLTALK_SUMMARIZE_TEST.formatted(format_smol_summarize_user), target_tokens=200_000),
         DatasetSpec(source=gsm8k.test.formatted(format_gsm8k), target_tokens=200_000),
+        DatasetSpec(source=smoltalk_apigen_aliased.test, target_tokens=200_000),
+        DatasetSpec(source=squad_v2.validation.formatted(format_squad_search), target_tokens=200_000),
     ]
 
 
@@ -623,15 +709,11 @@ def main():
         f"Output {OUTPUT_DIR}."
     )
     for name, tokens in (
-        ("ultrachat", 75),
-        ("squad ans/unans/contrast", 46),
-        ("hotpot + contrast", 23),
-        ("drop", 16),
-        ("synthqa ans/unans/contrast", 22.5),
-        ("teapot-chat", 10),
+        ("ultrachat + openhermes", 66),
+        ("in-context QnA", 128),
+        ("search-tool QnA", 24),
         ("rewrite/summarize/explore", 26),
-        ("fineweb replay", 12),
-        ("calculator+search tools", 9.5),
+        ("calculator + function calling", 26),
     ):
         print(f"  {name}: {tokens}M")
     config = build_config()
