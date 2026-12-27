@@ -29,12 +29,15 @@ from datasets import load_dataset
 from .chat_formats import current_chat_format, supervised_end
 from .modeling_teapot import split_conversation
 from .formatting import (
+    IMAGE_ROW_KEY,
     NO_REFERENCE,
     as_pairs,
     format_alpaca,
     format_alpaca_eval,
     format_arc,
     format_bfcl,
+    format_chartqa,
+    format_coco_caption,
     format_coqa,
     format_drop,
     format_hellaswag,
@@ -60,6 +63,7 @@ from .formatting import (
     format_synthqa_contrastive,
     format_synthqa_unanswerable,
     format_teapot_chat,
+    format_textvqa,
     format_when2call,
     format_when2call_ask,
     format_when2call_refuse,
@@ -444,6 +448,76 @@ TEAPOT_CHAT = DatasetSourceConfig(
     token_loss_weight_fn=_STOP_WEIGHT,
 )
 
+
+def _as_pil_image(value):
+    """Best-effort PIL RGB image from a datasets Image column or raw bytes."""
+    if value is None:
+        return None
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ImportError("Vision datasets need Pillow. pip install pillow") from exc
+    if isinstance(value, Image.Image):
+        return value.convert("RGB")
+    if isinstance(value, dict) and value.get("bytes") is not None:
+        import io
+
+        return Image.open(io.BytesIO(value["bytes"])).convert("RGB")
+    if isinstance(value, (bytes, bytearray)):
+        import io
+
+        return Image.open(io.BytesIO(value)).convert("RGB")
+    try:
+        return value.convert("RGB")
+    except Exception:
+        return None
+
+
+def attach_image(row: dict) -> dict:
+    """Copy the row's image onto ``IMAGE_ROW_KEY`` for the encoder / trainer."""
+    image = _as_pil_image(row.get("image") or row.get("jpg"))
+    if image is None:
+        return row
+    copied = dict(row)
+    copied[IMAGE_ROW_KEY] = image
+    return copied
+
+
+CHARTQA = DatasetSourceConfig(
+    name="HuggingFaceM4/ChartQA",
+    split="train",
+    is_sft=True,
+    preprocess_fn=attach_image,
+    chat_template_fn=format_chartqa,
+)
+CHARTQA_VAL = CHARTQA.model_copy(update={"split": "val"})
+TEXTVQA = DatasetSourceConfig(
+    name="lmms-lab/textvqa",
+    split="train",
+    is_sft=True,
+    preprocess_fn=attach_image,
+    chat_template_fn=format_textvqa,
+)
+TEXTVQA_VAL = TEXTVQA.model_copy(update={"split": "validation"})
+# HuggingFaceM4/COCO ships a legacy dataset script (COCO.py). Newer `datasets`
+# releases refuse scripts, so use the parquet Multimodal-Fatima mirrors instead.
+COCO_CAPTIONS = DatasetSourceConfig(
+    name="Multimodal-Fatima/COCO_captions_train",
+    split="train",
+    is_sft=True,
+    metric="coco",
+    preprocess_fn=attach_image,
+    chat_template_fn=format_coco_caption,
+)
+COCO_CAPTIONS_VAL = DatasetSourceConfig(
+    name="Multimodal-Fatima/COCO_captions_validation",
+    split="validation",
+    is_sft=True,
+    metric="coco",
+    preprocess_fn=attach_image,
+    chat_template_fn=format_coco_caption,
+)
+
 # Chat benchmarks. They are not part of the running mix. The published files
 # use a train split; these presets say test or eval so the train-split holdout
 # does not drop most of the benchmark. open_dataset reads the published file.
@@ -594,6 +668,12 @@ _PRESET_METRICS = {
     "ULTRACHAT_TEST": "sft_loss",
     "ALPACA": "sft_loss",
     "TEAPOT_CHAT": "chat",
+    "CHARTQA": "chartqa",
+    "CHARTQA_VAL": "chartqa",
+    "TEXTVQA": "textvqa",
+    "TEXTVQA_VAL": "textvqa",
+    "COCO_CAPTIONS": "coco",
+    "COCO_CAPTIONS_VAL": "coco",
     "SMOLTALK_APIGEN": "tools",
     "SMOLTALK_APIGEN_DECISION": "tools",
     "SMOLTALK_APIGEN_ALIASED": "tools",
@@ -672,6 +752,9 @@ squad_v2 = Dataset(train=SQUAD_V2, validation=SQUAD_V2_VAL)
 hotpot = Dataset(train=HOTPOT, validation=HOTPOT_VAL)
 synthqa = Dataset(train=SYNTHQA, test=SYNTHQA_TEST)
 teapot_chat = Dataset(train=TEAPOT_CHAT)
+chartqa = Dataset(train=CHARTQA, validation=CHARTQA_VAL)
+textvqa = Dataset(train=TEXTVQA, validation=TEXTVQA_VAL)
+coco_captions = Dataset(train=COCO_CAPTIONS, validation=COCO_CAPTIONS_VAL)
 arc_easy = Dataset(train=ARC_EASY, validation=ARC_EASY_VAL)
 hellaswag = Dataset(train=HELLASWAG, validation=HELLASWAG_VAL)
 piqa = Dataset(train=PIQA, validation=PIQA_VAL)
@@ -1089,6 +1172,9 @@ def iterate_encoded(
             if history and _chat_overflows(tokenizer, prompt, answer, seq_len) and split_conversation(history)[2]:
                 encoded["messages"] = history
                 encoded["answer"] = answer
+            image = worked.get(IMAGE_ROW_KEY)
+            if image is not None:
+                encoded["image"] = image
             yield encoded
 
 

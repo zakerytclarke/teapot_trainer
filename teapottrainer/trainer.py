@@ -356,19 +356,66 @@ class TeapotTrainer:
             raise SystemExit(f"checkpoint does not match the model config:\n  {detail}")
         custom_cls = self.m_cfg.custom_model_cls
         if self.m_cfg.model_type.lower() == "custom" and custom_cls is not None and not isinstance(loaded, custom_cls):
-            print(f"Copying {type(loaded).__name__} weights into {custom_cls.__name__}.")
+            import teapottrainer as _teapot_pkg
+
+            print(
+                f"Copying {type(loaded).__name__} weights into {custom_cls.__name__} "
+                f"(teapottrainer {_teapot_pkg.__version__})."
+            )
             rows = loaded.get_input_embeddings().weight.shape[0]
             model = self._build_model(vocab_size=max(len(tokenizer), int(rows)))
-            missing, unexpected = model.load_state_dict(loaded.state_dict(), strict=False)
+            # teapot1beta bundles a 384-d text embedder (``teapot_embedding``).
+            # A fresh TeapotVL build may construct a different default tower
+            # (often 768-d). Always reuse the checkpoint module and never feed
+            # embedder.* through load_state_dict — PyTorch raises on size
+            # mismatches even when strict=False.
+            if hasattr(loaded, "embedder") and hasattr(model, "embedder"):
+                src_shape = tuple(loaded.embedder.embeddings.word_embeddings.weight.shape)
+                dst_shape = tuple(model.embedder.embeddings.word_embeddings.weight.shape)
+                print(f"Replacing embedder {dst_shape} with checkpoint embedder {src_shape}.")
+                model.embedder = loaded.embedder
+                if getattr(loaded.config, "embedder_config", None) is not None:
+                    model.config.embedder_config = loaded.config.embedder_config
+                if getattr(loaded.config, "embedder_name", None):
+                    model.config.embedder_name = loaded.config.embedder_name
+                if getattr(loaded.config, "embedder_max_length", None) is not None:
+                    model.config.embedder_max_length = loaded.config.embedder_max_length
+                for pack_key in ("pack_top_k", "pack_context_length", "rag_retriever"):
+                    if hasattr(loaded.config, pack_key):
+                        setattr(model.config, pack_key, getattr(loaded.config, pack_key))
+            if hasattr(loaded, "rag_recency_bias"):
+                model.rag_recency_bias = loaded.rag_recency_bias
+
+            skip_prefixes = ("embedder.", "vision.", "vision_projector.")
+            target = model.state_dict()
+            source = loaded.state_dict()
+            compatible = {
+                key: value
+                for key, value in source.items()
+                if key in target
+                and not key.startswith(skip_prefixes)
+                and tuple(target[key].shape) == tuple(value.shape)
+            }
+            skipped = sorted(set(source) - set(compatible))
+            if skipped:
+                print(
+                    f"Skipped {len(skipped)} checkpoint tensors "
+                    f"(embedder/vision graft or shape mismatch)."
+                )
+            missing, unexpected = model.load_state_dict(compatible, strict=False)
             tied = {"lm_head.weight"} if getattr(model.config, "tie_word_embeddings", False) else set()
-            bad_missing = [key for key in missing if key not in tied and not key.startswith("embedder.")]
+            bad_missing = [
+                key
+                for key in missing
+                if key not in tied and not key.startswith(skip_prefixes)
+            ]
             if bad_missing or unexpected:
                 raise SystemExit(
                     "Checkpoint tensors do not match the custom model.\n"
                     f"  missing: {bad_missing}\n  unexpected: {list(unexpected)}"
                 )
-            kept = [key for key in missing if key.startswith("embedder.")]
-            print(f"Embedder stays as loaded ({len(kept)} tensors were not in the checkpoint).")
+            kept = [key for key in missing if key.startswith(skip_prefixes)]
+            print(f"Grafted modules stay as initialized ({len(kept)} tensors were not in the checkpoint).")
             del loaded
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -381,6 +428,9 @@ class TeapotTrainer:
             model.resize_token_embeddings(len(tokenizer))
         elif rows is not None and rows != len(tokenizer):
             print(f"Checkpoint embeddings have {rows} rows and the tokenizer has {len(tokenizer)}. Leaving the matrix as stored.")
+        if hasattr(model, "ensure_image_token"):
+            token_id = model.ensure_image_token(tokenizer)
+            print(f"Registered vision image token id={token_id}.")
         return model
 
     def _plateau_reached(self, tokens: int, metrics: dict) -> bool:
@@ -539,6 +589,10 @@ class TeapotTrainer:
         packed = []
         retrievals = []
         for sample in batch:
+            # Vision rows keep their image tokens; the text packer does not see pixels.
+            if sample.get("image") is not None:
+                packed.append(sample)
+                continue
             messages = sample.get("messages")
             answer = sample.get("answer")
             if not messages or not isinstance(answer, str) or not answer.strip():
@@ -563,6 +617,8 @@ class TeapotTrainer:
         ids, labels, mask, weights = [], [], [], []
         real_tokens = 0
         use_weights = False
+        images = []
+        has_image_flags = []
         for sample in batch:
             length = len(sample["input_ids"])
             pad = width - length
@@ -578,19 +634,39 @@ class TeapotTrainer:
                 use_weights = True
             weights.append([float(value) for value in sample_weights] + [0.0] * pad)
             real_tokens += length
+            image = sample.get("image")
+            has_image_flags.append(image is not None)
+            if image is not None:
+                images.append(image)
         input_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
         label_tensor = torch.tensor(labels, dtype=torch.long, device=self.device)
         kwargs = {"input_ids": input_ids}
         weight_tensor = None
-        if use_weights:
+        # Vision batches expand sequence length inside the model, so weighted
+        # CE on the unexpanded labels cannot be used. Prefer model-side loss.
+        if use_weights and not any(has_image_flags):
             weight_tensor = torch.tensor(weights, dtype=torch.float32, device=self.device)
         else:
             kwargs["labels"] = label_tensor
         if any(row.count(0) for row in mask):
             kwargs["attention_mask"] = torch.tensor(mask, dtype=torch.long, device=self.device)
+        if images:
+            kwargs["_teapot_images"] = images
+            kwargs["_teapot_has_image"] = has_image_flags
         return kwargs, label_tensor, weight_tensor, real_tokens
 
     def _language_loss(self, model, kwargs, label_tensor, weight_tensor, retrievals):
+        live = _unwrap(model)
+        images = kwargs.pop("_teapot_images", None)
+        has_flags = kwargs.pop("_teapot_has_image", None)
+        if images and hasattr(live, "prepare_images"):
+            kwargs["pixel_values"] = live.prepare_images(images)
+            kwargs["has_image"] = torch.tensor(has_flags, dtype=torch.bool, device=self.device)
+            if hasattr(live, "image_token_id"):
+                try:
+                    kwargs["image_token_id"] = live.image_token_id()
+                except RuntimeError:
+                    pass
         output = model(**kwargs)
         loss = (
             weighted_cross_entropy(output.logits, label_tensor, weight_tensor)
@@ -604,6 +680,8 @@ class TeapotTrainer:
 
     def _forward_backward(self, model, batch, tokenizer, phase_name: str):
         live = _unwrap(model)
+        if hasattr(live, "ensure_image_token"):
+            live.ensure_image_token(tokenizer)
         config = getattr(live, "config", None)
         # Deep copy so a hook can replace a field or edit a nested dict, and
         # both are undone after the batch. Assigning is the normal case.
@@ -768,16 +846,22 @@ class TeapotTrainer:
                     print(f" {key}  loss {loss:.4f}  ppl {math.exp(min(loss, 20)):.2f}")
                 continue
             print(f" scoring {key} ({kind}) on up to {self.eval_example_cap} examples...")
-            result = evaluate_source(
-                unwrapped,
-                tokenizer,
-                src,
-                device=self.device,
-                seq_len=self.m_cfg.seq_len,
-                max_examples=self.eval_example_cap,
-                seed=self.config.seed,
-                holdout_ratio=self.config.holdout_ratio,
-            )
+            try:
+                result = evaluate_source(
+                    unwrapped,
+                    tokenizer,
+                    src,
+                    device=self.device,
+                    seq_len=self.m_cfg.seq_len,
+                    max_examples=self.eval_example_cap,
+                    seed=self.config.seed,
+                    holdout_ratio=self.config.holdout_ratio,
+                )
+            except Exception as exc:
+                # One broken Hub source (legacy dataset scripts, missing split,
+                # etc.) should not abort the whole train/eval loop.
+                print(f"   SKIPPED {key}: {type(exc).__name__}: {exc}")
+                continue
             for name, value in result["metrics"].items():
                 flat[f"{key}/{name}"] = value
                 if not name.startswith("support"):
