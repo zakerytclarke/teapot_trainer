@@ -1,10 +1,12 @@
 """Llama language model with a Teapot embedding retriever in the same checkpoint.
 
-``build_rag_config`` is the shape ``train.py`` trains: 16 layers, hidden size
-768, 12 query heads, 4 key/value heads, SwiGLU width 2048. The position table
-is the retrieval pack window, 2,048 tokens. ``build_smollm_config`` is the
-separate SmolLM2-135M recipe. ``teapotai/teapotembedding`` is loaded before
-training and saved beside the language-model weights.
+``build_rag_config`` fills Llama fields the trainer does not pass. ``train.py``
+overrides them to the ~480M shape: 24 layers, hidden size 1280, 20 query heads,
+5 key/value heads, SwiGLU width 3456. The 2191bc snapshot still uses the 16 /
+768 / 12 / 4 / 2048 defaults. The position table is the retrieval pack window,
+2,048 tokens. ``build_smollm_config`` is the separate SmolLM2-135M recipe.
+``teapotai/teapotembedding`` is loaded before training and saved beside the
+language-model weights; it is a sidecar and is not in the LM parameter count.
 
 Each message is embedded once, truncated to the encoder's own context length.
 Packing stays a hard choice of the messages the encoder ranks as closest to the
@@ -563,11 +565,13 @@ class TeapotForCausalLM(LlamaForCausalLM):
 
 
 def build_rag_config(**kwargs) -> TeapotConfig:
-    """Use the previous 16-layer Llama shape, with the pack window as the whole context.
+    """Fill teapot Llama defaults, with the pack window as the whole context.
 
-    Retrieval never shows the language model more than ``pack_context_length``
-    tokens, so the position table is that same length. RoPE theta stays
-    500,000, which is what the trainer's Llama builder already used.
+    ``train.py`` passes the 24-layer 1280-wide recipe. Omitted fields still
+    land on the 2191bc 16-layer 768-wide shape. Retrieval never shows the
+    language model more than ``pack_context_length`` tokens, so the position
+    table is that same length. RoPE theta stays 500,000, which is what the
+    trainer's Llama builder already used.
     """
     window = int(kwargs.get("max_position_embeddings") or 2048)
     kwargs["pack_context_length"] = window

@@ -2,7 +2,7 @@
 
 `teapottrainer` is a config-driven library for pretraining and supervised fine-tuning of causal language models. You describe the model and a recipe of training phases. Each phase has a dataset mix, a token budget, checkpoints, and hooks. `TeapotTrainer` runs that list in order and can resume from the last checkpoint.
 
-The from-scratch month run in `train.py` is written up in [Month-long 135M run](#month-long-135m-run).
+The from-scratch month run in `train.py` is written up in [Month-long 500M run](#month-long-500m-run). The finished 135M recipe is frozen in [`recipes/2191bc.json`](recipes/2191bc.json).
 
 ```bash
 pip install teapottrainer
@@ -188,7 +188,7 @@ print(tokenizer.decode(output[0], skip_special_tokens=True))
 
 ## Retrieval
 
-`TeapotForCausalLM` is the previous 16-layer Llama shape plus the `teapotai/teapotembedding` encoder: hidden size 768, 12 query heads, 4 key/value heads, SwiGLU width 2048. The language model is trained from scratch. Its position table is the 2,048-token pack window. The embedding model is loaded before training and saved in the same checkpoint.
+`TeapotForCausalLM` is the language-model shape `train.py` asks for plus the `teapotai/teapotembedding` encoder. The 500M run is 24 layers, hidden size 1280, 20 query heads, 5 key/value heads, SwiGLU width 3456. The encoder is a sidecar and is not in that LM count. The language model is trained from scratch. Its position table is the 2,048-token pack window. The embedding model is loaded before training and saved in the same checkpoint.
 
 A chat is packed into 2,048 tokens. The system prompt and the latest user message are always kept. Earlier user and assistant messages are scored by cosine similarity to that latest user message, in one encoder batch. Each message is embedded whole and truncated at the encoder's position table (512 tokens), not split into pieces. The closest messages are placed in chronological order after the system prompt and before the latest user message. One message may fill whatever room is left.
 
@@ -229,50 +229,38 @@ pip install -e ".[dev]"
 pytest
 ```
 
-## Month-long 135M run
+## Month-long 500M run
 
-The goal is a 135M assistant that answers from the context and the tools it is given, and that can work a problem. A finished supervised copy is saved at least once a day, so the assistant can be compared as pretraining grows. The run starts from scratch (`init_from` is empty) and is sized to finish inside a month. Nothing is loaded from the earlier 40B checkpoint.
+The goal is a ~480M base trained on 100B tokens, then a later dedicated SFT. Probe copies of the 126.5M mix are saved every 20B tokens so transfer can be compared as pretraining grows. The run starts from scratch (`init_from` is empty) on the dedicated RTX 5090. Nothing is loaded from 2191bc. That 135M / 66B recipe is frozen in [`recipes/train_2191bc.py`](recipes/train_2191bc.py) and [`recipes/2191bc.json`](recipes/2191bc.json).
 
-The shape is the 16-layer Llama: hidden size 768, 12 query heads, 4 key/value heads, SwiGLU width 2048, RoPE theta 500,000, position table 2,048. Tied embeddings and the SmolLM vocabulary of 49,152 put the language model at 138,437,376 parameters. The `teapotai/teapotembedding` encoder is loaded when the model is built and saved in every checkpoint. Supervised prompts use `chat_format="smollm"`, the SmolLM2-135M-Instruct template, including its default system line when a chat has no system message. Pretrain checkpoints do not carry that template.
+The shape is the 24-layer Llama: hidden size 1280, 20 query heads, 5 key/value heads (GQA, head dim 64), SwiGLU width 3456, RoPE theta 500,000, position table 2,048. Tied embeddings and the SmolLM vocabulary of 49,152 put the language model at 479,786,240 parameters. The `teapotai/teapotembedding` encoder is loaded when the model is built and saved in every checkpoint; it is a sidecar and is not in the 500M count. Supervised prompts use `chat_format="smollm"`, the SmolLM2-135M-Instruct template, including its default system line when a chat has no system message. Pretrain checkpoints do not carry that template.
 
-Launch it from the repo with `python train.py`. `fresh=False` continues `checkpoints/resume` after a crash: the base optimizer, the sample cursor, and any supervised copy that already wrote `metrics.json`. The first launch has no resume file, so the model is new.
+Launch it from the repo with `python train.py`. `fresh=False` continues `checkpoints/resume` after a crash: the base optimizer, the sample cursor, and any supervised copy that already wrote `metrics.json`. The first launch has no resume file, so the model is new. Do not point this script at the live 2191bc checkout.
 
-Measured speeds from the previous run put pretrain near 70,500 tokens/s, the bridge near 10,300 tokens/s, and one supervised copy at about 5 to 8 hours. Long chats also run the retriever, and each checkpoint scores the evals, so a day lands toward the long end of that range. At about 785MB per checkpoint, the saved pairs need about 40GB.
+Peak learning rate is 2e-3. Cosine after 2% warmup (~2B tokens), floor 0.1× peak. AdamW is decoupled, betas (0.9, 0.95), eps 1e-8, weight decay 0.1 on matrices and 0 on 1D.
+
+135M ran near 73 ktok/s. 500M is about 3.6× the parameters; expect roughly 30–40 ktok/s on the same 5090.
 
 ### Pretrain
 
-66B tokens, about 10.8 days of compute. One decoder pass, compiled, learning rate peaked at 3e-3. The mix is web text, math, code, and textbooks.
+100B tokens, on the order of a month at ~35 ktok/s. One decoder pass, compiled, learning rate peaked at 2e-3. The mix is the same shares as 2191bc, scaled to 100B.
 
 | Dataset | Tokens | Share |
 | --- | ---: | ---: |
-| FineWeb-Edu | 26.4B | 40% |
-| DCLM-Edu | 9.9B | 15% |
-| FineMath | 9.9B | 15% |
-| InfiWebMath | 6.6B | 10% |
-| Stack-Edu | 6.6B | 10% |
-| Cosmopedia | 6.6B | 10% |
+| FineWeb-Edu | 40B | 40% |
+| DCLM-Edu | 15B | 15% |
+| FineMath | 15B | 15% |
+| InfiWebMath | 10B | 10% |
+| Stack-Edu | 10B | 10% |
+| Cosmopedia | 10B | 10% |
 
-Every 3B tokens is about 11.8 hours. The trainer saves that base checkpoint, scores the holdouts, trains one full supervised copy, and then returns to the same pretrain optimizer. That pair is about 17 to 20 hours, so one base checkpoint and one finished assistant land each day. There are 21 interior copies, at 3B through 63B, plus one more from the finished 66B weights. If the FineWeb holdout improves by less than 0.02 nats across any 20B tokens, pretrain stops and that last base still gets its supervised copy.
+Every 20B tokens the trainer saves that base checkpoint, scores the holdouts, trains one 126.5M supervised probe, and then returns to the same pretrain optimizer. Copies land at 20B, 40B, 60B, 80B, and the finished 100B weights. There is no bridge in this job, and FineWeb plateau is not an auto-stop.
 
-### Bridge
+### Supervised probe
 
-4B tokens, about 4.5 days. Eager, learning rate peaked at 3e-4, and the loop is drawn from 1 to 4 passes (average 2.5). The same documents as pretrain, narrowed to the text worth a second read.
+126.5M tokens per copy. Learning rate peaked at 6e-4. Half the batches are one decoder pass, and the rest are spread from 2 through 10 (average 3.5). A multi-turn chat that does not fit in 2,048 tokens is packed by the retriever: low-scoring earlier turns are dropped, the rest stay in conversation order, and the encoder is trained on that choice.
 
-| Dataset | Tokens | Share |
-| --- | ---: | ---: |
-| FineMath | 1.2B | 30% |
-| InfiWebMath | 0.8B | 20% |
-| Cosmopedia | 0.8B | 20% |
-| FineWeb-Edu | 0.6B | 15% |
-| Stack-Edu | 0.6B | 15% |
-
-One interior checkpoint fires at 3B, about 3.4 days in, and that base gets its own supervised copy. The last 1B is about 27 hours. The final supervised run then starts from the finished bridge weights.
-
-### Supervised copy
-
-121.5M tokens per copy, about 5 to 8 hours. Learning rate peaked at 6e-4. Half the batches are one decoder pass, and the rest are spread from 2 through 10 (average 3.5). A multi-turn chat that does not fit in 2,048 tokens is packed by the retriever: low-scoring earlier turns are dropped, the rest stay in conversation order, and the encoder is trained on that choice.
-
-A full run trains 24 copies: 21 during pretrain, one from the finished pretrain, one from the bridge checkpoint at 3B, and the last one from the finished bridge. Together that is 2.92B supervised tokens.
+This mix is a probe of pretrain transfer, the same 126.5M recipe 2191bc used. Dedicated post-pretrain SFT is a later job (1.0–2.0B, QnA-first) and is not launched from `train.py`.
 
 | Dataset | Tokens | What it teaches |
 | --- | ---: | --- |
@@ -301,4 +289,8 @@ Each checkpoint scores FineWeb, constraints, APIGen decision and aliased calls, 
 
 ### Wall clock
 
-Pretrain plus its 22 supervised copies is about 16 to 18 days. The bridge plus its two supervised copies is about 5 to 5.5 days. A full run is about 3 weeks at the measured speeds, and still inside a month if each supervised copy takes 8 hours.
+100B pretrain at 35 ktok/s is about 33 days. Five probes at ~6 hours each add about a day and a half. Dedicated SFT after this cosine job is separate.
+
+## 2191bc snapshot
+
+`recipes/train_2191bc.py` is the 16-layer 768-wide recipe that launched `teapot-SmolLM2-135M-2191bc`: 66B pretrain at 3e-3, 3B probe cadence, 4B bridge, and the 126.5M mix as both probe and trailing SFT. `recipes/2191bc.json` stores the same numbers. Leave that live run on its own checkout.

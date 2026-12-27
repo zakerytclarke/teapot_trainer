@@ -122,6 +122,8 @@ def test_parameter_count_matches_a_tied_llama():
         total += param.numel()
     assert llama_parameter_count(vocab, hidden, layers, heads, kv, intermediate) == total
     assert llama_parameter_count(49152, 576, 30, 9, 3, 1536) == SMOLLM_PARAMETER_COUNT
+    assert llama_parameter_count(49152, 768, 16, 12, 4, 2048) == 138_437_376
+    assert llama_parameter_count(49152, 1280, 24, 20, 5, 3456) == 479_786_240
 
 
 def test_latest_user_message_is_the_query():

@@ -216,8 +216,8 @@ class TrainingConfig(BaseModel):
             self.sft_datasets = list(supervised.datasets)
             if supervised.lr is not None:
                 self.sft_lr = float(supervised.lr)
-        else:
-            self.sft_datasets = []
+        # else keep caller-provided sft_datasets. A cosine job can hash a
+        # checkpoint-probe mix without a trailing SFT phase.
         for phase in self.phases:
             if phase.eval_datasets:
                 self.eval_datasets = list(phase.eval_datasets)
