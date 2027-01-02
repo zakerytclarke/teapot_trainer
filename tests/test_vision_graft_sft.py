@@ -1,36 +1,29 @@
-"""Vision-graft SFT recipe stays on the 777M graft and a caller-chosen folder."""
+"""Vision-graft SFT recipe stays on Zakery's VL mix and the 777M graft."""
 
-from recipes.train_777m_vision_graft_sft import (
-    INIT_FROM,
-    INIT_REVISION,
-    OUTPUT_DIR,
-    TOKEN_BUDGET,
-    config,
-    parse_args,
-    sft,
+from recipes.train_777m_vision_graft_sft import build_vl_config_graft, config, sft
+from teapottrainer.datasets import (
+    CHARTQA,
+    COCO_CAPTIONS,
+    HERMES_FUNCTION_CALLING,
+    SMOLTALK_APIGEN,
+    TEXTVQA,
 )
-from teapottrainer.datasets import CHARTQA, COCO_CAPTIONS, SMOLTALK_REWRITE, TEXTVQA, ULTRACHAT
 
 
 VISION = {id(CHARTQA), id(TEXTVQA), id(COCO_CAPTIONS)}
 
 
-def test_parse_args_takes_output_directory():
-    args = parse_args(["--output", "/tmp/teapot-777m-vision-graft-sft-jan2"])
-    assert args.output == "/tmp/teapot-777m-vision-graft-sft-jan2"
-    assert parse_args([]).output == OUTPUT_DIR
-
-
-def test_mix_covers_assistant_and_ocr_skills():
+def test_mix_is_the_40m_vl_sft_recipe():
     mix = sft.datasets
     total = sum(spec.target_tokens for spec in mix)
-    assert total == TOKEN_BUDGET == 60_000_000
+    assert total == sft.token_budget == 40_000_000
+    assert sft.checkpoint.every_tokens == 10_000_000
+    assert sft.lr == 1e-4
     vision = sum(spec.target_tokens for spec in mix if id(spec.source) in VISION)
-    assert vision == 15_000_000
+    assert vision == 6_000_000
     sources = {id(spec.source) for spec in mix}
-    assert id(SMOLTALK_REWRITE) in sources
-    assert id(ULTRACHAT) in sources
-    assert id(TEXTVQA) in sources
+    assert id(SMOLTALK_APIGEN) in sources
+    assert id(HERMES_FUNCTION_CALLING) in sources
 
 
 def test_trainer_honors_output_dir(tmp_path):
@@ -48,11 +41,9 @@ def test_trainer_honors_output_dir(tmp_path):
 
 
 def test_config_keeps_graft_shape_and_output_dir():
-    assert config.output_dir == OUTPUT_DIR
-    assert OUTPUT_DIR.endswith("teapot-777m-vision-graft-sft-jan2")
-    assert config.init_from == INIT_FROM == "teapotai/teapot1large"
-    assert config.tokenizer == INIT_FROM
-    assert INIT_REVISION == "vision-graft"
+    assert config.output_dir == "./runs/teapot-777m-vision-graft-sft-jan2"
+    assert config.init_from == "teapotai/teapot1large"
+    assert config.tokenizer == "teapotai/teapot1large"
     assert config.batch_size == 1
     assert config.grad_accum == 16
     assert config.model.hidden_size == 1536
@@ -61,7 +52,7 @@ def test_config_keeps_graft_shape_and_output_dir():
     assert config.model.kv_heads == 3
     assert config.model.intermediate == 4608
     assert config.model.seq_len == 2048
-    built = config.model.custom_config_cls(
+    built = build_vl_config_graft(
         vocab_size=49153,
         hidden_size=1536,
         num_hidden_layers=25,
@@ -72,6 +63,7 @@ def test_config_keeps_graft_shape_and_output_dir():
     )
     assert built.pixel_shuffle_r == 2
     assert built.max_image_tiles == 4
+    assert built.num_image_tokens == 256
     assert built.vision_name == "google/siglip-base-patch16-512"
     assert built.embedder_name == "sentence-transformers/all-MiniLM-L6-v2"
     assert built.freeze_vision is True
