@@ -2,8 +2,9 @@
 
 The language model, MiniLM retriever, vocab, and looped recurrence stay as
 they are. This script loads that text checkpoint with teapottrainer, attaches
-``TeapotVLForCausalLM`` (SigLIP-B/16 at 512px, pixel-shuffle r=4, MLP into
-hidden size 1536), and writes a new checkpoint that later SFT can load.
+``TeapotVLForCausalLM`` (SigLIP-B/16 at 512px, pixel-shuffle r=2, up to 4
+local tiles plus a global thumbnail, MLP into hidden size 1536), and writes a
+new checkpoint that later SFT can load.
 It does not train.
 
 Usage::
@@ -44,6 +45,7 @@ import teapottrainer.modeling_teapot  # noqa: F401  registers TeapotForCausalLM
 import teapottrainer.modeling_teapot_vl  # noqa: F401  registers TeapotVLForCausalLM
 from teapottrainer.modeling_teapot import TeapotConfig, TeapotForCausalLM
 from teapottrainer.modeling_teapot_vl import (
+    GRAFT_MAX_IMAGE_TILES,
     GRAFT_PIXEL_SHUFFLE_R,
     GRAFT_VISION_NAME,
     IMAGE_TOKEN,
@@ -96,7 +98,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pixel-shuffle-r",
         type=int,
         default=GRAFT_PIXEL_SHUFFLE_R,
-        help="Pixel-shuffle factor. 4 turns a 512px SigLIP tile into 64 LM tokens.",
+        help="Pixel-shuffle factor. 2 turns a 512px SigLIP tile into 256 LM tokens.",
+    )
+    parser.add_argument(
+        "--max-image-tiles",
+        type=int,
+        default=GRAFT_MAX_IMAGE_TILES,
+        help="Max local 512px tiles for a large image. A global thumbnail is added when the image is split.",
     )
     parser.add_argument(
         "--smoke-tiny",
@@ -199,6 +207,7 @@ def build_vl_from_text(
     *,
     vision_name: str,
     pixel_shuffle_r: int,
+    max_image_tiles: int = GRAFT_MAX_IMAGE_TILES,
     vision_config: dict | None = None,
     pretrained_vision=None,
 ) -> TeapotVLForCausalLM:
@@ -207,6 +216,7 @@ def build_vl_from_text(
     data["architectures"] = ["TeapotVLForCausalLM"]
     data["vision_name"] = vision_name
     data["pixel_shuffle_r"] = int(pixel_shuffle_r)
+    data["max_image_tiles"] = int(max_image_tiles)
     data["image_token"] = IMAGE_TOKEN
     data["freeze_vision"] = True
     data["freeze_embedder"] = True
@@ -242,6 +252,7 @@ def graft_checkpoint(
     *,
     vision_name: str,
     pixel_shuffle_r: int,
+    max_image_tiles: int = GRAFT_MAX_IMAGE_TILES,
     require_full_depth: bool = True,
     vision_config: dict | None = None,
     pretrained_vision=None,
@@ -261,6 +272,7 @@ def graft_checkpoint(
         text_model,
         vision_name=vision_name,
         pixel_shuffle_r=pixel_shuffle_r,
+        max_image_tiles=max_image_tiles,
         vision_config=vision_config,
         pretrained_vision=pretrained_vision,
     )
@@ -274,7 +286,19 @@ def graft_checkpoint(
     vl.save_pretrained(output_dir)
     tokenizer.save_pretrained(output_dir)
     _copy_sidecar_files(source_dir, output_dir)
+    _save_vision_processor(vl, output_dir)
     return vl
+
+
+def _save_vision_processor(model: TeapotVLForCausalLM, output_dir: Path) -> None:
+    """Ship the SigLIP processor next to the checkpoint when it can be loaded."""
+    try:
+        processor = model.vision_processor()
+    except Exception:
+        return
+    dest = Path(output_dir) / "vision_processor"
+    dest.mkdir(parents=True, exist_ok=True)
+    processor.save_pretrained(dest)
 
 
 def smoke_text_forward(checkpoint_dir: Path) -> dict:
@@ -300,6 +324,7 @@ def smoke_text_forward(checkpoint_dir: Path) -> dict:
         "model_type": type(model).__name__,
         "num_image_tokens": int(getattr(model.config, "num_image_tokens", 0) or 0),
         "pixel_shuffle_r": int(getattr(model.config, "pixel_shuffle_r", 0) or 0),
+        "max_image_tiles": int(getattr(model.config, "max_image_tiles", 1) or 1),
         "vision_name": getattr(model.config, "vision_name", None),
     }
 
@@ -400,6 +425,7 @@ def run_smoke_tiny(output_dir: Path, seed: int = 0) -> dict:
         output_dir,
         vision_name="tiny-random-siglip",
         pixel_shuffle_r=2,
+        max_image_tiles=1,
         require_full_depth=False,
         vision_config=_tiny_vision_config(),
         tokenizer=tokenizer,
@@ -430,6 +456,7 @@ def main(argv: list[str] | None = None) -> None:
         output,
         vision_name=args.vision_name,
         pixel_shuffle_r=args.pixel_shuffle_r,
+        max_image_tiles=args.max_image_tiles,
         require_full_depth=True,
     )
     result = smoke_text_forward(output)
