@@ -42,6 +42,10 @@ from .modeling_teapot import TeapotConfig, TeapotForCausalLM, build_rag_config
 IMAGE_TOKEN = "<image>"
 DEFAULT_VISION_NAME = "google/siglip-base-patch16-224"
 DEFAULT_NUM_IMAGE_TOKENS = 32
+# 777M graft default. SmolVLM-scale LMs do better with SigLIP-B/16 than SO400M,
+# and 512px plus pixel-shuffle keeps OCR tiles inside the teapot window.
+GRAFT_VISION_NAME = "google/siglip-base-patch16-512"
+GRAFT_PIXEL_SHUFFLE_R = 4
 
 
 def load_image_value(value: Any):
@@ -132,6 +136,9 @@ class TeapotVLConfig(TeapotConfig):
     vision_name: str = DEFAULT_VISION_NAME
     vision_config: dict | None = None
     num_image_tokens: int = DEFAULT_NUM_IMAGE_TOKENS
+    # 0 keeps the older average-pool path used by the teapot1beta VL recipes.
+    # 4 is the 777M graft: each 2x2-of-patches group becomes one LM token.
+    pixel_shuffle_r: int = 0
     image_token: str = IMAGE_TOKEN
     freeze_vision: bool = True
     freeze_embedder: bool = True
@@ -158,16 +165,35 @@ class TeapotVLForCausalLM(TeapotForCausalLM):
     def __init__(self, config: TeapotVLConfig):
         super().__init__(config)
         self.vision = self._build_vision(config)
-        vision_dim = int(self.vision.config.vision_config.hidden_size)
-        self.vision_projector = VisionProjector(vision_dim, int(config.hidden_size))
+        vision_dim = self._vision_hidden_size()
+        shuffle_r = int(getattr(config, "pixel_shuffle_r", 0) or 0)
+        projector_in = vision_dim * (shuffle_r ** 2) if shuffle_r > 1 else vision_dim
+        if shuffle_r > 1:
+            config.num_image_tokens = self._shuffled_token_count(shuffle_r)
+        self.vision_projector = VisionProjector(projector_in, int(config.hidden_size))
         self._vision_processor = None
         self._image_token_id: int | None = None
-        if getattr(config, "freeze_vision", True):
+        self.freeze_sidecars()
+
+    def freeze_sidecars(self) -> None:
+        """Keep the vision tower and MiniLM retriever frozen when the config says so.
+
+        ``from_pretrained`` rebuilds parameters after ``__init__``, so reload
+        has to freeze again or later SFT would train SigLIP and MiniLM.
+        """
+        if getattr(self.config, "freeze_vision", True) and hasattr(self, "vision"):
             self.vision.requires_grad_(False)
             self.vision.eval()
-        if getattr(config, "freeze_embedder", True) and hasattr(self, "embedder"):
+        if getattr(self.config, "freeze_embedder", True) and hasattr(self, "embedder"):
             self.embedder.requires_grad_(False)
             self.embedder.eval()
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        model = super().from_pretrained(*args, **kwargs)
+        if hasattr(model, "freeze_sidecars"):
+            model.freeze_sidecars()
+        return model
 
     def _build_vision(self, config: TeapotVLConfig):
         if config.vision_config is None:
@@ -182,6 +208,45 @@ class TeapotVLForCausalLM(TeapotForCausalLM):
             # SigLIP root config dict from to_dict()
             return AutoModel.from_config(AutoConfig.from_dict(config.vision_config))
         return AutoModel.from_config(AutoConfig.for_model(model_type, **data))
+
+    def _vision_config(self):
+        cfg = self.vision.config
+        return getattr(cfg, "vision_config", cfg)
+
+    def _vision_hidden_size(self) -> int:
+        return int(self._vision_config().hidden_size)
+
+    def _patch_grid_side(self) -> int:
+        vision_cfg = self._vision_config()
+        image_size = int(vision_cfg.image_size)
+        patch_size = int(vision_cfg.patch_size)
+        if image_size % patch_size:
+            raise ValueError(f"image_size {image_size} is not divisible by patch_size {patch_size}.")
+        return image_size // patch_size
+
+    def _shuffled_token_count(self, shuffle_r: int) -> int:
+        side = self._patch_grid_side()
+        if side % shuffle_r:
+            raise ValueError(f"patch grid {side} is not divisible by pixel_shuffle_r={shuffle_r}.")
+        reduced = side // shuffle_r
+        return reduced * reduced
+
+    def pixel_shuffle(self, hidden: torch.Tensor, shuffle_r: int) -> torch.Tensor:
+        """Fold each ``r x r`` patch neighborhood into the channel axis.
+
+        ``hidden`` is ``[batch, patches, dim]`` on a square grid. The result is
+        ``[batch, patches / r^2, dim * r^2]``.
+        """
+        batch, patches, dim = hidden.shape
+        side = int(patches ** 0.5)
+        if side * side != patches:
+            raise ValueError(f"pixel shuffle needs a square patch grid, got {patches} patches.")
+        if side % shuffle_r:
+            raise ValueError(f"patch grid {side} is not divisible by pixel_shuffle_r={shuffle_r}.")
+        hidden = hidden.view(batch, side, side, dim)
+        hidden = hidden.view(batch, side // shuffle_r, shuffle_r, side // shuffle_r, shuffle_r, dim)
+        hidden = hidden.permute(0, 1, 3, 2, 4, 5).contiguous()
+        return hidden.view(batch, (side // shuffle_r) * (side // shuffle_r), dim * shuffle_r * shuffle_r)
 
     def vision_processor(self):
         if self._vision_processor is None:
@@ -237,12 +302,16 @@ class TeapotVLForCausalLM(TeapotForCausalLM):
                 hidden = self.vision.vision_model(pixel_values=pixel_values).last_hidden_state
         finally:
             self.vision.train(was_training)
-        b, patches, dim = hidden.shape
-        n = max(1, int(getattr(self.config, "num_image_tokens", DEFAULT_NUM_IMAGE_TOKENS)))
-        if patches % n == 0:
-            pooled = hidden.view(b, n, patches // n, dim).mean(dim=2)
+        shuffle_r = int(getattr(self.config, "pixel_shuffle_r", 0) or 0)
+        if shuffle_r > 1:
+            pooled = self.pixel_shuffle(hidden, shuffle_r)
         else:
-            pooled = F.adaptive_avg_pool1d(hidden.transpose(1, 2), n).transpose(1, 2)
+            b, patches, dim = hidden.shape
+            n = max(1, int(getattr(self.config, "num_image_tokens", DEFAULT_NUM_IMAGE_TOKENS)))
+            if patches % n == 0:
+                pooled = hidden.view(b, n, patches // n, dim).mean(dim=2)
+            else:
+                pooled = F.adaptive_avg_pool1d(hidden.transpose(1, 2), n).transpose(1, 2)
         return self.vision_projector(pooled.to(dtype=self.vision_projector.net[0].weight.dtype))
 
     def _embed_tokens(self):
@@ -501,6 +570,7 @@ def build_vl_config(**kwargs) -> TeapotVLConfig:
     data["model_type"] = "teapot_vl"
     data.setdefault("vision_name", DEFAULT_VISION_NAME)
     data.setdefault("num_image_tokens", DEFAULT_NUM_IMAGE_TOKENS)
+    data.setdefault("pixel_shuffle_r", 0)
     data.setdefault("image_token", IMAGE_TOKEN)
     data.setdefault("freeze_vision", True)
     data.setdefault("freeze_embedder", True)
