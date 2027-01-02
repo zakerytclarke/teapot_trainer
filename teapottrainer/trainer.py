@@ -285,7 +285,8 @@ class TeapotTrainer:
             return value
 
         run_hash = hashlib.md5(json.dumps(freeze(safe_dict), sort_keys=True, default=str).encode()).hexdigest()[:6]
-        self.output_dir = f"./runs/teapot-{tokenizer_short}-{run_hash}"
+        override = (getattr(self.config, "output_dir", None) or "").strip()
+        self.output_dir = override or f"./runs/teapot-{tokenizer_short}-{run_hash}"
         os.makedirs(self.output_dir, exist_ok=True)
         tb_log_path = self.config.logging_dir or os.path.join(self.output_dir, "runs")
         self.writer = SummaryWriter(log_dir=tb_log_path)
@@ -348,6 +349,7 @@ class TeapotTrainer:
         for the teapot model.
         """
         import teapottrainer.modeling_teapot  # noqa: F401  registers the auto classes
+        import teapottrainer.modeling_teapot_vl  # noqa: F401  registers TeapotVL
 
         loaded = AutoModelForCausalLM.from_pretrained(source, dtype=torch.float32, trust_remote_code=True)
         mismatches = architecture_mismatches(loaded.config, self.m_cfg)
@@ -355,7 +357,18 @@ class TeapotTrainer:
             detail = "\n  ".join(mismatches)
             raise SystemExit(f"checkpoint does not match the model config:\n  {detail}")
         custom_cls = self.m_cfg.custom_model_cls
-        if self.m_cfg.model_type.lower() == "custom" and custom_cls is not None and not isinstance(loaded, custom_cls):
+        # Hub ``trust_remote_code`` builds a dynamic subclass. That object is
+        # the grafted VL model, even though it is not ``isinstance`` of the
+        # local class. Copying it would drop ``vision.*`` and the projector.
+        same_custom = custom_cls is not None and (
+            isinstance(loaded, custom_cls)
+            or (
+                type(loaded).__name__ == custom_cls.__name__
+                and getattr(loaded.config, "model_type", None)
+                == getattr(getattr(custom_cls, "config_class", None), "model_type", None)
+            )
+        )
+        if self.m_cfg.model_type.lower() == "custom" and custom_cls is not None and not same_custom:
             import teapottrainer as _teapot_pkg
 
             print(
@@ -421,6 +434,8 @@ class TeapotTrainer:
                 torch.cuda.empty_cache()
         else:
             model = loaded
+            if hasattr(model, "freeze_sidecars"):
+                model.freeze_sidecars()
         embedding = model.get_input_embeddings()
         rows = None if embedding is None else embedding.weight.shape[0]
         if rows is not None and rows < len(tokenizer):
