@@ -41,6 +41,7 @@ LOCKED_TRAINING_FIELDS = {
     "weight_decay",
     "compile",
     "logging_dir",
+    "output_dir",
     "eval_every_percent",
     "eval_every_tokens",
     "plateau_window_tokens",

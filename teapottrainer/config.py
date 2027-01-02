@@ -149,6 +149,8 @@ class TrainingConfig(BaseModel):
     weight_decay: float = 0.1
     compile: bool = True
     logging_dir: Optional[str] = None
+    # When set, the run writes here instead of ``./runs/teapot-<hash>``.
+    output_dir: Optional[str] = None
     
     eval_every_percent: float = 5.0
     # When positive, checkpoint every this many tokens instead of by percent.
